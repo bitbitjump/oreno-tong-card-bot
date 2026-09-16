@@ -8,6 +8,55 @@ from card_party_bot.games import BigTwoGame
 
 
 class DiscordCommandStructureTest(unittest.TestCase):
+    def test_game_module_is_derived_from_direct_and_picker_commands(self) -> None:
+        direct = SimpleNamespace(
+            command=SimpleNamespace(qualified_name="card poker_99_party create"),
+            data={},
+        )
+        picker = SimpleNamespace(
+            command=SimpleNamespace(qualified_name="card poker create-thread"),
+            data={
+                "options": [
+                    {
+                        "name": "poker",
+                        "options": [
+                            {
+                                "name": "create-thread",
+                                "options": [
+                                    {"name": "game", "value": "old_maid"}
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        action = SimpleNamespace(
+            command=SimpleNamespace(qualified_name="card poker join"), data={}
+        )
+
+        self.assertEqual(CardsCog._module_for_interaction(direct), "ninety_nine")
+        self.assertEqual(CardsCog._module_for_interaction(picker), "old_maid")
+        self.assertIsNone(CardsCog._module_for_interaction(action))
+
+    def test_disabled_module_rejects_new_game_ephemerally(self) -> None:
+        store = SimpleNamespace(is_module_enabled=lambda *args, **kwargs: False)
+        cog = CardsCog(SimpleNamespace(session_store=store))
+        response = SimpleNamespace(is_done=lambda: False, send_message=AsyncMock())
+        interaction = SimpleNamespace(
+            command=SimpleNamespace(qualified_name="card tarot create"),
+            data={},
+            guild_id=123,
+            response=response,
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+
+        allowed = asyncio.run(cog.interaction_check(interaction))
+
+        self.assertFalse(allowed)
+        response.send_message.assert_awaited_once()
+        self.assertTrue(response.send_message.await_args.kwargs["ephemeral"])
+
     def test_card_root_contains_poker_game_commands(self) -> None:
         bot = CardPartyBot()
         try:
@@ -20,6 +69,7 @@ class DiscordCommandStructureTest(unittest.TestCase):
                     "poker_99_party", "tarot", "tarot_rws_daily", "tarot_rws_single",
                     "tarot_rws_three", "tarot_rws_relationship",
                     "tarot_rws_celtic", "tarot_rws_custom", "story", "oracle",
+                    "settings",
                 ],
             )
             self.assertEqual(

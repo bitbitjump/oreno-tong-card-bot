@@ -77,6 +77,40 @@ class SessionStoreTest(unittest.TestCase):
             SessionStore(path).delete(100)
             self.assertEqual(SessionStore(path).load_all(), [])
 
+    def test_guild_module_settings_are_independent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionStore(Path(directory) / "state.sqlite3")
+            defaults = {"big_two": True, "old_maid": True, "werewolf": False}
+            store.set_module_settings(
+                100, {"big_two": False, "old_maid": True}, updated_by=1
+            )
+            store.set_module_settings(
+                200, {"big_two": True, "old_maid": False}, updated_by=2
+            )
+
+            self.assertEqual(
+                store.module_settings(100, defaults),
+                {"big_two": False, "old_maid": True, "werewolf": False},
+            )
+            self.assertEqual(
+                store.module_settings(200, defaults),
+                {"big_two": True, "old_maid": False, "werewolf": False},
+            )
+            self.assertFalse(store.is_module_enabled(100, "big_two"))
+            self.assertTrue(store.is_module_enabled(200, "big_two"))
+
+    def test_admin_link_expires_after_it_is_consumed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionStore(Path(directory) / "state.sqlite3")
+            token = store.create_admin_link(100, 200)
+            access = store.get_admin_access(token)
+            self.assertIsNotNone(access)
+            assert access is not None
+            self.assertEqual((access.guild_id, access.user_id), (100, 200))
+
+            store.consume_admin_link(token)
+            self.assertIsNone(store.get_admin_access(token))
+
 
 if __name__ == "__main__":
     unittest.main()

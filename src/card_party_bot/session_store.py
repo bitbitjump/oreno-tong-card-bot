@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 from typing import Any
 
@@ -224,6 +226,13 @@ class StoredSession:
     last_activity_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class AdminAccess:
+    guild_id: int
+    user_id: int
+    expires_at: str
+
+
 class SessionStore:
     """Durable game state shared by restarts and future request runtimes."""
 
@@ -259,9 +268,30 @@ class SessionStore:
                 CREATE INDEX IF NOT EXISTS idx_game_sessions_guild
                 ON game_sessions(guild_id, status)
                 """
+        module_sql = """
+                CREATE TABLE IF NOT EXISTS guild_modules (
+                    guild_id BIGINT NOT NULL,
+                    module_key TEXT NOT NULL,
+                    enabled BOOLEAN NOT NULL,
+                    updated_by BIGINT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, module_key)
+                )
+                """
+        admin_sql = """
+                CREATE TABLE IF NOT EXISTS admin_links (
+                    token_hash TEXT PRIMARY KEY,
+                    guild_id BIGINT NOT NULL,
+                    user_id BIGINT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                )
+                """
         with self._connection() as connection:
             connection.execute(table_sql)
             connection.execute(index_sql)
+            connection.execute(module_sql)
+            connection.execute(admin_sql)
 
     def _sql(self, query: str) -> str:
         if self.uses_postgres:
@@ -435,4 +465,121 @@ class SessionStore:
             connection.execute(
                 self._sql("DELETE FROM game_sessions WHERE channel_id = ?"),
                 (channel_id,),
+            )
+
+    def module_settings(
+        self, guild_id: int, defaults: dict[str, bool]
+    ) -> dict[str, bool]:
+        settings = dict(defaults)
+        with self._connection() as connection:
+            rows = connection.execute(
+                self._sql(
+                    "SELECT module_key, enabled FROM guild_modules WHERE guild_id = ?"
+                ),
+                (guild_id,),
+            ).fetchall()
+        for row in rows:
+            key = str(row["module_key"])
+            if key in settings:
+                settings[key] = bool(row["enabled"])
+        return settings
+
+    def is_module_enabled(
+        self, guild_id: int, module_key: str, *, default: bool = True
+    ) -> bool:
+        with self._connection() as connection:
+            row = connection.execute(
+                self._sql(
+                    "SELECT enabled FROM guild_modules "
+                    "WHERE guild_id = ? AND module_key = ?"
+                ),
+                (guild_id, module_key),
+            ).fetchone()
+        return default if row is None else bool(row["enabled"])
+
+    def set_module_settings(
+        self, guild_id: int, settings: dict[str, bool], *, updated_by: int
+    ) -> None:
+        now = _now()
+        with self._connection() as connection:
+            for module_key, enabled in settings.items():
+                connection.execute(
+                    self._sql("""
+                    INSERT INTO guild_modules
+                    (guild_id, module_key, enabled, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, module_key) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        updated_by = excluded.updated_by,
+                        updated_at = excluded.updated_at
+                    """),
+                    (
+                        guild_id,
+                        module_key,
+                        enabled if self.uses_postgres else int(enabled),
+                        updated_by,
+                        now,
+                    ),
+                )
+
+    @staticmethod
+    def _token_hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def create_admin_link(
+        self, guild_id: int, user_id: int, *, ttl_minutes: int = 10
+    ) -> str:
+        token = secrets.token_urlsafe(32)
+        now = datetime.now(UTC)
+        expires_at = (now + timedelta(minutes=ttl_minutes)).isoformat()
+        with self._connection() as connection:
+            connection.execute(
+                self._sql("DELETE FROM admin_links WHERE expires_at <= ?"),
+                (now.isoformat(),),
+            )
+            connection.execute(
+                self._sql("""
+                INSERT INTO admin_links
+                (token_hash, guild_id, user_id, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                """),
+                (
+                    self._token_hash(token),
+                    guild_id,
+                    user_id,
+                    now.isoformat(),
+                    expires_at,
+                ),
+            )
+        return token
+
+    def get_admin_access(self, token: str) -> AdminAccess | None:
+        token_hash = self._token_hash(token)
+        with self._connection() as connection:
+            row = connection.execute(
+                self._sql(
+                    "SELECT guild_id, user_id, expires_at FROM admin_links "
+                    "WHERE token_hash = ?"
+                ),
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            if str(row["expires_at"]) <= _now():
+                connection.execute(
+                    self._sql("DELETE FROM admin_links WHERE token_hash = ?"),
+                    (token_hash,),
+                )
+                return None
+        return AdminAccess(
+            guild_id=int(row["guild_id"]),
+            user_id=int(row["user_id"]),
+            expires_at=str(row["expires_at"]),
+        )
+
+    def consume_admin_link(self, token: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                self._sql("DELETE FROM admin_links WHERE token_hash = ?"),
+                (self._token_hash(token),),
             )

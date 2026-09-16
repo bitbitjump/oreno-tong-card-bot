@@ -24,6 +24,7 @@ from .content_cards import (
 )
 from .content_store import CardContentStore, OracleRecord
 from .games import BigTwoGame, CardGame, GameError, NinetyNineGame, OldMaidGame, Phase
+from .guild_modules import MODULE_BY_KEY
 from .interaction_server import InteractionServer
 from .session_store import SessionStore, deserialize_game, deserialize_tarot
 from .tarot import SpreadPosition, TAROT_SPREADS, TarotSession, TarotSpread
@@ -472,7 +473,65 @@ class CardsCog(commands.Cog):
         self.tables: dict[int, TableSession] = {}
         self.tarot_sessions: dict[int, TarotTableSession] = {}
         self._content_store: CardContentStore | None = None
-        self.session_store = SessionStore()
+        shared_store = getattr(bot, "session_store", None)
+        self.session_store = shared_store if shared_store is not None else SessionStore()
+
+    @staticmethod
+    def _raw_option(data: dict, name: str) -> str | None:
+        for option in data.get("options", []):
+            if option.get("name") == name and "value" in option:
+                return str(option["value"])
+            nested = CardsCog._raw_option(option, name)
+            if nested is not None:
+                return nested
+        return None
+
+    @classmethod
+    def _module_for_interaction(cls, interaction: discord.Interaction) -> str | None:
+        command = interaction.command
+        qualified_name = command.qualified_name if command is not None else ""
+        if qualified_name.startswith("card poker_big_two"):
+            return "big_two"
+        if qualified_name.startswith("card poker_old_maid"):
+            return "old_maid"
+        if qualified_name.startswith(("card poker_99", "card poker_99_party")):
+            return "ninety_nine"
+        if qualified_name.startswith("card tarot"):
+            return "tarot"
+        if qualified_name.startswith("card story"):
+            return "story"
+        if qualified_name.startswith("card oracle"):
+            return "oracle"
+        if qualified_name in {"card poker create", "card poker create-thread"}:
+            selected = cls._raw_option(interaction.data or {}, "game")
+            return {
+                "big_two": "big_two",
+                "old_maid": "old_maid",
+                "ninety_nine": "ninety_nine",
+                "ninety_nine_party": "ninety_nine",
+            }.get(selected or "")
+        return None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        module_key = self._module_for_interaction(interaction)
+        if module_key is None or interaction.guild_id is None:
+            return True
+        module = MODULE_BY_KEY[module_key]
+        if self.session_store.is_module_enabled(
+            interaction.guild_id,
+            module_key,
+            default=module.default_enabled,
+        ):
+            return True
+        message = (
+            f"本伺服器已停用「{module.name}」。具備「管理伺服器」權限的人，"
+            "可以使用 `/card settings` 重新開啟。"
+        )
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+        return False
 
     def restore_sessions(self) -> int:
         """Restore durable state and reconnect persistent component handlers."""
@@ -1065,6 +1124,37 @@ class CardsCog(commands.Cog):
                 skipped += 1
         await interaction.response.send_message(
             f"已匯入 {imported} 張；略過 {skipped} 筆無效或非本伺服器 Emoji。", ephemeral=True
+        )
+
+    @card.command(name="settings", description="取得本伺服器的遊戲模組管理連結")
+    @app_commands.guild_only()
+    async def settings_command(self, interaction: discord.Interaction) -> None:
+        member = interaction.user
+        if not isinstance(member, discord.Member) or not member.guild_permissions.manage_guild:
+            await interaction.response.send_message(
+                "只有具備「管理伺服器」權限的人可以調整遊戲模組。",
+                ephemeral=True,
+            )
+            return
+        if interaction.guild_id is None:
+            await interaction.response.send_message(
+                "請在要設定的伺服器中使用這個指令。", ephemeral=True
+            )
+            return
+        token = self.session_store.create_admin_link(
+            interaction.guild_id, interaction.user.id, ttl_minutes=10
+        )
+        base_url = (
+            os.getenv("PUBLIC_BASE_URL", "").strip()
+            or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+            or f"http://localhost:{os.getenv('PORT', '8080')}"
+        ).rstrip("/")
+        await interaction.response.send_message(
+            "這是本伺服器的私人遊戲模組管理連結：\n"
+            f"[開啟管理頁]({base_url}/manage/{token})\n"
+            "連結會在 10 分鐘後失效，而且只能儲存一次；請勿轉傳。",
+            ephemeral=True,
+            suppress_embeds=True,
         )
 
     @poker.command(name="create", description="在目前頻道建立一桌")
@@ -2201,6 +2291,7 @@ class CardPartyBot(commands.Bot):
 
     def __init__(self) -> None:
         super().__init__(command_prefix=commands.when_mentioned, intents=discord.Intents.default())
+        self.session_store = SessionStore()
         self._cleaned_guild_ids: set[int] = set()
         self.interaction_server: InteractionServer | None = None
 
