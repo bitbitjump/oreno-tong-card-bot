@@ -1,0 +1,2265 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import io
+import json
+import os
+import random
+import re
+from typing import cast
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from .cards import cards_text
+from .content_cards import (
+    ORACLE_CATEGORY_NAMES,
+    STORY_CATEGORY_NAMES,
+    STORY_PRESETS,
+    OracleCard,
+    draw_oracle_cards,
+    draw_story_cards,
+)
+from .content_store import CardContentStore, OracleRecord
+from .games import BigTwoGame, CardGame, GameError, NinetyNineGame, OldMaidGame, Phase
+from .interaction_server import InteractionServer
+from .session_store import SessionStore, deserialize_game, deserialize_tarot
+from .tarot import SpreadPosition, TAROT_SPREADS, TarotSession, TarotSpread
+
+
+SOURCE_CHOICES = [
+    app_commands.Choice(name="內建牌庫", value="built_in"),
+    app_commands.Choice(name="伺服器自訂牌庫", value="custom"),
+    app_commands.Choice(name="混合牌庫", value="mixed"),
+]
+STORY_CATEGORY_CHOICES = [
+    app_commands.Choice(name=name, value=value)
+    for value, name in STORY_CATEGORY_NAMES.items()
+]
+ORACLE_CATEGORY_CHOICES = [
+    app_commands.Choice(name=name, value=value)
+    for value, name in ORACLE_CATEGORY_NAMES.items()
+]
+LOCATION_CHOICES = [
+    app_commands.Choice(name="目前頻道", value="channel"),
+    app_commands.Choice(name="自動開討論串", value="thread"),
+]
+CUSTOM_EMOJI_RE = re.compile(r"^<(a?):([A-Za-z0-9_]+):(\d+)>$")
+
+
+@dataclass(slots=True)
+class TableSession:
+    game: CardGame
+    guild_id: int = 0
+    message: discord.Message | discord.PartialMessage | None = None
+    message_id: int | None = None
+    thread_id: int | None = None
+    order_message: discord.Message | discord.PartialMessage | None = None
+    order_message_id: int | None = None
+    confirming: bool = False
+    ready_ids: set[int] = field(default_factory=set)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass(slots=True)
+class TarotTableSession:
+    reading: TarotSession
+    guild_id: int = 0
+    message: discord.Message | discord.PartialMessage | None = None
+    message_id: int | None = None
+    thread_id: int | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def display_name(user: discord.abc.User) -> str:
+    return getattr(user, "display_name", user.name)
+
+
+class BigTwoCardSelect(discord.ui.Select):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        game = cast(BigTwoGame, cog.tables[channel_id].game)
+        options = [
+            discord.SelectOption(label=card.label, value=card.code)
+            for card in game.hand(user_id)
+        ]
+        super().__init__(
+            placeholder="選 1～5 張要出的牌",
+            min_values=1,
+            max_values=min(5, len(options)),
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的手牌選單。", ephemeral=True)
+            return
+        await self.cog.submit_big_two_play(interaction, self.channel_id, self.values)
+
+
+class BigTwoHandView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=90)
+        self.add_item(BigTwoCardSelect(cog, channel_id, user_id))
+
+
+class NinetyNineCardSelect(discord.ui.Select):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        game = cast(NinetyNineGame, cog.tables[channel_id].game)
+        operation_names = {
+            "zero": "歸零", "plus": "加", "minus": "減",
+            "pass": "Pass", "set": "設為 99", "reverse": "反轉",
+            "choose": "指定玩家", "swap": "指定換牌", "rotate": "逆時針輪轉",
+        }
+        options = []
+        for card, operation, result in game.legal_moves(user_id):
+            description = f"{operation_names[operation]} → 中央點數 {result}"
+            options.append(
+                discord.SelectOption(
+                    label=f"{card.label}｜{description}",
+                    value=f"{card.code}:{operation}",
+                )
+            )
+        super().__init__(
+            placeholder="選擇要出的牌與效果",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的出牌選單。", ephemeral=True)
+            return
+        card_code, operation = self.values[0].split(":", 1)
+        if operation in {"choose", "swap"}:
+            await interaction.response.edit_message(
+                content="請選擇指定的玩家：",
+                view=NinetyNineTargetView(
+                    self.cog,
+                    self.channel_id,
+                    self.user_id,
+                    card_code,
+                    operation,
+                ),
+            )
+            return
+        await self.cog.submit_ninety_nine_play(
+            interaction, self.channel_id, card_code, operation
+        )
+
+
+class NinetyNineHandView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=90)
+        self.add_item(NinetyNineCardSelect(cog, channel_id, user_id))
+
+
+class NinetyNineTargetSelect(discord.ui.Select):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        card_code: str,
+        operation: str,
+    ) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.card_code = card_code
+        self.operation = operation
+        game = cast(NinetyNineGame, cog.tables[channel_id].game)
+        candidates = game.active_players
+        if operation == "swap":
+            candidates = [player for player in candidates if player.user_id != user_id]
+        options = [
+            discord.SelectOption(label=player.name, value=str(player.user_id))
+            for player in candidates
+        ]
+        super().__init__(
+            placeholder="選擇玩家",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的玩家選單。", ephemeral=True)
+            return
+        await self.cog.submit_ninety_nine_play(
+            interaction,
+            self.channel_id,
+            self.card_code,
+            self.operation,
+            int(self.values[0]),
+        )
+
+
+class NinetyNineTargetView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        card_code: str,
+        operation: str,
+    ) -> None:
+        super().__init__(timeout=90)
+        self.add_item(
+            NinetyNineTargetSelect(
+                cog, channel_id, user_id, card_code, operation
+            )
+        )
+
+
+class OldMaidDrawSelect(discord.ui.Select):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        target_id: int,
+        count: int,
+        turn_token: int,
+    ) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.target_id = target_id
+        self.turn_token = turn_token
+        options = [
+            discord.SelectOption(label=f"第 {index + 1} 張牌", value=str(index))
+            for index in range(count)
+        ]
+        super().__init__(
+            placeholder="選一張牌（牌面是隱藏的）",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的抽牌選單。", ephemeral=True)
+            return
+        await self.cog.submit_old_maid_draw(
+            interaction,
+            self.channel_id,
+            self.target_id,
+            int(self.values[0]),
+            self.turn_token,
+        )
+
+
+class OldMaidDrawView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        target_id: int,
+        count: int,
+        turn_token: int,
+    ) -> None:
+        super().__init__(timeout=90)
+        self.add_item(
+            OldMaidDrawSelect(cog, channel_id, user_id, target_id, count, turn_token)
+        )
+
+
+class TableView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.channel_id = channel_id
+        game = cog.tables[channel_id].game
+        session = cog.tables[channel_id]
+
+        if game.phase is Phase.LOBBY:
+            self._button("加入", discord.ButtonStyle.success, "join", self._join)
+            self._button("離開", discord.ButtonStyle.secondary, "leave", self._leave)
+            if session.confirming:
+                self._button("確認參加", discord.ButtonStyle.primary, "confirm", self._confirm)
+            else:
+                self._button("開始確認", discord.ButtonStyle.primary, "start", self._start)
+                if isinstance(game, BigTwoGame):
+                    self._button(
+                        "使用鬼牌（已選）" if game.include_jokers else "使用鬼牌",
+                        discord.ButtonStyle.primary if game.include_jokers else discord.ButtonStyle.secondary,
+                        "jokers_on",
+                        self._jokers_on,
+                        row=1,
+                    )
+                    self._button(
+                        "不使用鬼牌（已選）" if not game.include_jokers else "不使用鬼牌",
+                        discord.ButtonStyle.primary if not game.include_jokers else discord.ButtonStyle.secondary,
+                        "jokers_off",
+                        self._jokers_off,
+                        row=1,
+                    )
+        elif game.phase is Phase.PLAYING:
+            self._button("看手牌", discord.ButtonStyle.secondary, "hand", self._hand)
+            if isinstance(game, BigTwoGame):
+                self._button("出牌", discord.ButtonStyle.success, "play", self._play)
+                self._button("Pass", discord.ButtonStyle.danger, "pass", self._pass)
+            elif isinstance(game, NinetyNineGame):
+                self._button("出牌", discord.ButtonStyle.success, "play", self._play)
+            else:
+                self._button("抽一張", discord.ButtonStyle.primary, "draw", self._draw)
+        else:
+            self._button("再來一局", discord.ButtonStyle.success, "replay", self._start)
+            self._button("關桌", discord.ButtonStyle.danger, "close", self._close)
+
+    def _button(
+        self,
+        label: str,
+        style: discord.ButtonStyle,
+        action: str,
+        callback,
+        *,
+        row: int = 0,
+    ) -> None:
+        button = discord.ui.Button(
+            label=label,
+            style=style,
+            custom_id=f"card:poker:{self.channel_id}:{action}",
+            row=row,
+        )
+        button.callback = callback
+        self.add_item(button)
+
+    async def _join(self, interaction: discord.Interaction) -> None:
+        await self.cog.join_table(interaction, self.channel_id)
+
+    async def _leave(self, interaction: discord.Interaction) -> None:
+        await self.cog.leave_table(interaction, self.channel_id)
+
+    async def _start(self, interaction: discord.Interaction) -> None:
+        await self.cog.start_table(interaction, self.channel_id)
+
+    async def _confirm(self, interaction: discord.Interaction) -> None:
+        await self.cog.confirm_table(interaction, self.channel_id)
+
+    async def _jokers_on(self, interaction: discord.Interaction) -> None:
+        await self.cog.set_jokers(interaction, self.channel_id, enabled=True)
+
+    async def _jokers_off(self, interaction: discord.Interaction) -> None:
+        await self.cog.set_jokers(interaction, self.channel_id, enabled=False)
+
+    async def _close(self, interaction: discord.Interaction) -> None:
+        await self.cog.close_table(interaction, self.channel_id)
+
+    async def _hand(self, interaction: discord.Interaction) -> None:
+        await self.cog.show_hand(interaction, self.channel_id)
+
+    async def _play(self, interaction: discord.Interaction) -> None:
+        session = self.cog.tables.get(self.channel_id)
+        if session is not None and isinstance(session.game, NinetyNineGame):
+            await self.cog.show_ninety_nine_picker(interaction, self.channel_id)
+        else:
+            await self.cog.show_big_two_picker(interaction, self.channel_id)
+
+    async def _pass(self, interaction: discord.Interaction) -> None:
+        await self.cog.pass_big_two(interaction, self.channel_id)
+
+    async def _draw(self, interaction: discord.Interaction) -> None:
+        await self.cog.show_old_maid_picker(interaction, self.channel_id)
+
+
+class TarotView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.channel_id = channel_id
+        reading = cog.tarot_sessions[channel_id].reading
+        if reading.completed:
+            self._button("重新開始", discord.ButtonStyle.success, "restart", self._restart)
+        elif not reading.started:
+            self._button("洗牌", discord.ButtonStyle.secondary, "shuffle", self._shuffle)
+            self._button("切牌", discord.ButtonStyle.secondary, "cut", self._cut)
+            self._button("開始抽牌", discord.ButtonStyle.primary, "begin", self._begin)
+            self._button("取消", discord.ButtonStyle.danger, "cancel", self._cancel)
+        else:
+            self._button("抽一張", discord.ButtonStyle.primary, "draw", self._draw)
+            self._button("取消", discord.ButtonStyle.danger, "cancel", self._cancel)
+
+    def _button(self, label: str, style: discord.ButtonStyle, action: str, callback) -> None:
+        button = discord.ui.Button(
+            label=label,
+            style=style,
+            custom_id=f"card:tarot:{self.channel_id}:{action}",
+        )
+        button.callback = callback
+        self.add_item(button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        session = self.cog.tarot_sessions.get(self.channel_id)
+        if session is None:
+            await interaction.response.send_message("這個牌局已不存在。", ephemeral=True)
+            return False
+        if interaction.user.id != session.reading.owner_id:
+            await interaction.response.send_message("只有開啟牌局的人可以操作。", ephemeral=True)
+            return False
+        return True
+
+    async def _shuffle(self, interaction: discord.Interaction) -> None:
+        await self.cog.tarot_action(interaction, self.channel_id, "shuffle")
+
+    async def _cut(self, interaction: discord.Interaction) -> None:
+        await self.cog.tarot_action(interaction, self.channel_id, "cut")
+
+    async def _begin(self, interaction: discord.Interaction) -> None:
+        await self.cog.tarot_action(interaction, self.channel_id, "begin")
+
+    async def _draw(self, interaction: discord.Interaction) -> None:
+        await self.cog.tarot_action(interaction, self.channel_id, "draw")
+
+    async def _restart(self, interaction: discord.Interaction) -> None:
+        await self.cog.tarot_action(interaction, self.channel_id, "restart")
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        await self.cog.tarot_action(interaction, self.channel_id, "cancel")
+
+
+class CardsCog(commands.Cog):
+    card = app_commands.Group(name="card", description="卡牌活動與遊戲")
+    # `poker` is the newcomer-friendly launcher with a game picker. The
+    # underscored groups are direct, mode-specific entrances.
+    poker = app_commands.Group(name="poker", description="撲克牌遊戲", parent=card)
+    poker_big_two = app_commands.Group(
+        name="poker_big_two", description="大老二", parent=card
+    )
+    poker_old_maid = app_commands.Group(
+        name="poker_old_maid", description="抽鬼牌", parent=card
+    )
+    poker_99 = app_commands.Group(name="poker_99", description="99 一般模式", parent=card)
+    poker_99_party = app_commands.Group(
+        name="poker_99_party", description="99 Party 模式", parent=card
+    )
+    tarot = app_commands.Group(name="tarot", description="塔羅快速建立", parent=card)
+    tarot_rws_daily = app_commands.Group(
+        name="tarot_rws_daily", description="RWS 每日一張", parent=card
+    )
+    tarot_rws_single = app_commands.Group(
+        name="tarot_rws_single", description="RWS 單張指引", parent=card
+    )
+    tarot_rws_three = app_commands.Group(
+        name="tarot_rws_three", description="RWS 過去現在未來", parent=card
+    )
+    tarot_rws_relationship = app_commands.Group(
+        name="tarot_rws_relationship", description="RWS 六張關係牌陣", parent=card
+    )
+    tarot_rws_celtic = app_commands.Group(
+        name="tarot_rws_celtic", description="RWS 凱爾特十字", parent=card
+    )
+    tarot_rws_custom = app_commands.Group(
+        name="tarot_rws_custom", description="RWS 自訂張數", parent=card
+    )
+    story = app_commands.Group(name="story", description="故事靈感卡", parent=card)
+    oracle = app_commands.Group(name="oracle", description="Emoji 神諭卡", parent=card)
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self.tables: dict[int, TableSession] = {}
+        self.tarot_sessions: dict[int, TarotTableSession] = {}
+        self._content_store: CardContentStore | None = None
+        self.session_store = SessionStore()
+
+    def restore_sessions(self) -> int:
+        """Restore durable state and reconnect persistent component handlers."""
+        restored = 0
+        for stored in self.session_store.load_all():
+            try:
+                if stored.session_type == "poker":
+                    session = TableSession(
+                        deserialize_game(stored.game_type, stored.state),
+                        guild_id=stored.guild_id,
+                        message_id=stored.message_id,
+                        thread_id=stored.thread_id,
+                        order_message_id=stored.order_message_id,
+                        confirming=stored.confirming,
+                        ready_ids=set(stored.ready_ids),
+                    )
+                    self.tables[stored.channel_id] = session
+                    self.bot.add_view(TableView(self, stored.channel_id))
+                elif stored.session_type == "tarot":
+                    session = TarotTableSession(
+                        deserialize_tarot(stored.state),
+                        guild_id=stored.guild_id,
+                        message_id=stored.message_id,
+                        thread_id=stored.thread_id,
+                    )
+                    self.tarot_sessions[stored.channel_id] = session
+                    self.bot.add_view(TarotView(self, stored.channel_id))
+                else:
+                    continue
+                restored += 1
+            except (KeyError, TypeError, ValueError) as error:
+                print(f"Skipping invalid saved session {stored.channel_id}: {error}")
+        return restored
+
+    @property
+    def content_store(self) -> CardContentStore:
+        if self._content_store is None:
+            self._content_store = CardContentStore()
+        return self._content_store
+
+    def _persist_table(self, channel_id: int) -> None:
+        session = self.tables.get(channel_id)
+        if session is None or not session.guild_id:
+            return
+        if session.message is not None:
+            session.message_id = session.message.id
+        if session.order_message is not None:
+            session.order_message_id = session.order_message.id
+        self.session_store.save_table(
+            channel_id=channel_id,
+            guild_id=session.guild_id,
+            game=session.game,
+            thread_id=session.thread_id,
+            message_id=session.message_id,
+            order_message_id=session.order_message_id,
+            confirming=session.confirming,
+            ready_ids=session.ready_ids,
+        )
+
+    def _persist_tarot(self, channel_id: int) -> None:
+        session = self.tarot_sessions.get(channel_id)
+        if session is None or not session.guild_id:
+            return
+        if session.message is not None:
+            session.message_id = session.message.id
+        self.session_store.save_tarot(
+            channel_id=channel_id,
+            guild_id=session.guild_id,
+            reading=session.reading,
+            thread_id=session.thread_id,
+            message_id=session.message_id,
+        )
+
+    async def _partial_message(
+        self, channel_id: int, message_id: int | None
+    ) -> discord.PartialMessage | None:
+        if message_id is None:
+            return None
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return None
+        getter = getattr(channel, "get_partial_message", None)
+        return getter(message_id) if getter is not None else None
+
+    @poker_big_two.command(name="create", description="建立大老二牌桌")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def direct_big_two_create(
+        self,
+        interaction: discord.Interaction,
+        location: app_commands.Choice[str],
+        jokers: bool = False,
+    ) -> None:
+        await self._create_direct_table(
+            interaction,
+            BigTwoGame(interaction.user.id, include_jokers=jokers),
+            location.value,
+        )
+
+    @poker_old_maid.command(name="create", description="建立抽鬼牌牌桌")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def direct_old_maid_create(
+        self, interaction: discord.Interaction, location: app_commands.Choice[str]
+    ) -> None:
+        await self._create_direct_table(
+            interaction, OldMaidGame(interaction.user.id), location.value
+        )
+
+    @poker_99.command(name="create", description="建立 99 一般模式牌桌")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def direct_ninety_nine_create(
+        self,
+        interaction: discord.Interaction,
+        location: app_commands.Choice[str],
+        hand_size: app_commands.Range[int, 1, 10] = 5,
+        starting_total: app_commands.Range[int, 0, 99] = 50,
+        jokers: bool = False,
+    ) -> None:
+        await self._create_direct_table(
+            interaction,
+            NinetyNineGame(
+                interaction.user.id,
+                hand_size=hand_size,
+                starting_total=starting_total,
+                include_jokers=jokers,
+            ),
+            location.value,
+        )
+
+    @poker_99_party.command(name="create", description="建立 99 Party 模式牌桌")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def direct_ninety_nine_party_create(
+        self,
+        interaction: discord.Interaction,
+        location: app_commands.Choice[str],
+        hand_size: app_commands.Range[int, 1, 10] = 5,
+        starting_total: app_commands.Range[int, 0, 99] = 50,
+        jokers: bool = False,
+    ) -> None:
+        await self._create_direct_table(
+            interaction,
+            NinetyNineGame(
+                interaction.user.id,
+                hand_size=hand_size,
+                starting_total=starting_total,
+                include_jokers=jokers,
+                party_mode=True,
+            ),
+            location.value,
+        )
+
+    @tarot.command(name="create", description="用選單建立塔羅牌局")
+    @app_commands.choices(
+        rules=[app_commands.Choice(name="Rider–Waite–Smith（RWS）", value="rws")],
+        spread=[
+            app_commands.Choice(name="每日一張", value="daily"),
+            app_commands.Choice(name="單張指引", value="single"),
+            app_commands.Choice(name="過去・現在・未來", value="three"),
+            app_commands.Choice(name="六張關係牌陣", value="relationship"),
+            app_commands.Choice(name="凱爾特十字", value="celtic"),
+            app_commands.Choice(name="自訂張數", value="custom"),
+        ],
+        location=LOCATION_CHOICES,
+    )
+    @app_commands.guild_only()
+    async def tarot_quick_create(
+        self,
+        interaction: discord.Interaction,
+        rules: app_commands.Choice[str],
+        spread: app_commands.Choice[str],
+        location: app_commands.Choice[str],
+        reversals: bool = True,
+        major_only: bool = False,
+        question: app_commands.Range[str, 1, 300] | None = None,
+        count: app_commands.Range[int, 1, 15] = 3,
+    ) -> None:
+        del rules  # The selected rule is encoded in the current single RWS implementation.
+        if spread.value == "custom":
+            selected = TarotSpread(
+                "custom",
+                f"自訂 {count} 張",
+                tuple(
+                    SpreadPosition(f"第 {index} 張", "依抽牌順序提供象徵性提示")
+                    for index in range(1, count + 1)
+                ),
+                " ─── ".join(f"[{index}]" for index in range(1, count + 1)),
+            )
+        else:
+            selected = TAROT_SPREADS[spread.value]
+        await self._create_tarot(
+            interaction, selected, location.value, reversals, major_only, question
+        )
+
+    @tarot_rws_daily.command(name="create", description="建立 RWS 每日一張牌局")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def tarot_daily_create(
+        self,
+        interaction: discord.Interaction,
+        location: app_commands.Choice[str],
+        reversals: bool = True,
+        major_only: bool = False,
+        question: app_commands.Range[str, 1, 300] | None = None,
+    ) -> None:
+        await self._create_tarot(
+            interaction, TAROT_SPREADS["daily"], location.value,
+            reversals, major_only, question,
+        )
+
+    @tarot_rws_single.command(name="create", description="建立 RWS 單張指引牌局")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def tarot_single_create(
+        self,
+        interaction: discord.Interaction,
+        location: app_commands.Choice[str],
+        reversals: bool = True,
+        major_only: bool = False,
+        question: app_commands.Range[str, 1, 300] | None = None,
+    ) -> None:
+        await self._create_tarot(
+            interaction, TAROT_SPREADS["single"], location.value,
+            reversals, major_only, question,
+        )
+
+    @tarot_rws_three.command(name="create", description="建立 RWS 三張牌局")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def tarot_three_create(
+        self,
+        interaction: discord.Interaction,
+        location: app_commands.Choice[str],
+        reversals: bool = True,
+        major_only: bool = False,
+        question: app_commands.Range[str, 1, 300] | None = None,
+    ) -> None:
+        await self._create_tarot(
+            interaction, TAROT_SPREADS["three"], location.value,
+            reversals, major_only, question,
+        )
+
+    @tarot_rws_relationship.command(name="create", description="建立 RWS 六張關係牌陣")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def tarot_relationship_create(
+        self,
+        interaction: discord.Interaction,
+        location: app_commands.Choice[str],
+        reversals: bool = True,
+        major_only: bool = False,
+        question: app_commands.Range[str, 1, 300] | None = None,
+    ) -> None:
+        await self._create_tarot(
+            interaction, TAROT_SPREADS["relationship"], location.value,
+            reversals, major_only, question,
+        )
+
+    @tarot_rws_celtic.command(name="create", description="建立 RWS 凱爾特十字牌陣")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def tarot_celtic_create(
+        self,
+        interaction: discord.Interaction,
+        location: app_commands.Choice[str],
+        reversals: bool = True,
+        major_only: bool = False,
+        question: app_commands.Range[str, 1, 300] | None = None,
+    ) -> None:
+        await self._create_tarot(
+            interaction, TAROT_SPREADS["celtic"], location.value,
+            reversals, major_only, question,
+        )
+
+    @tarot_rws_custom.command(name="create", description="建立 RWS 自訂張數牌局")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def tarot_custom_create(
+        self,
+        interaction: discord.Interaction,
+        count: app_commands.Range[int, 1, 15],
+        location: app_commands.Choice[str],
+        reversals: bool = True,
+        major_only: bool = False,
+        question: app_commands.Range[str, 1, 300] | None = None,
+    ) -> None:
+        spread = TarotSpread(
+            "custom",
+            f"自訂 {count} 張",
+            tuple(
+                SpreadPosition(f"第 {index} 張", "依抽牌順序提供象徵性提示")
+                for index in range(1, count + 1)
+            ),
+            " ─── ".join(f"[{index}]" for index in range(1, count + 1)),
+        )
+        await self._create_tarot(
+            interaction, spread, location.value, reversals, major_only, question
+        )
+
+    @story.command(name="three", description="抽角色、地點、事件各一張")
+    @app_commands.choices(source=SOURCE_CHOICES)
+    @app_commands.guild_only()
+    async def story_three(
+        self, interaction: discord.Interaction, source: app_commands.Choice[str]
+    ) -> None:
+        await self._draw_story_preset(interaction, "three", source.value)
+
+    @story.command(name="full", description="抽一套六張完整故事靈感")
+    @app_commands.choices(source=SOURCE_CHOICES)
+    @app_commands.guild_only()
+    async def story_full(
+        self, interaction: discord.Interaction, source: app_commands.Choice[str]
+    ) -> None:
+        await self._draw_story_preset(interaction, "full", source.value)
+
+    @story.command(name="character", description="抽角色、目標、秘密各一張")
+    @app_commands.choices(source=SOURCE_CHOICES)
+    @app_commands.guild_only()
+    async def story_character(
+        self, interaction: discord.Interaction, source: app_commands.Choice[str]
+    ) -> None:
+        await self._draw_story_preset(interaction, "character", source.value)
+
+    @story.command(name="hook", description="抽事件、衝突、秘密各一張")
+    @app_commands.choices(source=SOURCE_CHOICES)
+    @app_commands.guild_only()
+    async def story_hook(
+        self, interaction: discord.Interaction, source: app_commands.Choice[str]
+    ) -> None:
+        await self._draw_story_preset(interaction, "hook", source.value)
+
+    @story.command(name="custom", description="自訂每個故事類別要抽幾張")
+    @app_commands.choices(source=SOURCE_CHOICES)
+    @app_commands.guild_only()
+    async def story_custom(
+        self,
+        interaction: discord.Interaction,
+        source: app_commands.Choice[str],
+        character: app_commands.Range[int, 0, 10] = 0,
+        location: app_commands.Range[int, 0, 10] = 0,
+        object: app_commands.Range[int, 0, 10] = 0,
+        event: app_commands.Range[int, 0, 10] = 0,
+        conflict: app_commands.Range[int, 0, 10] = 0,
+        mood: app_commands.Range[int, 0, 10] = 0,
+        goal: app_commands.Range[int, 0, 10] = 0,
+        secret: app_commands.Range[int, 0, 10] = 0,
+    ) -> None:
+        counts = {
+            "character": character, "location": location, "object": object,
+            "event": event, "conflict": conflict, "mood": mood,
+            "goal": goal, "secret": secret,
+        }
+        await self._draw_story(interaction, "自訂故事包", counts, source.value)
+
+    @story.command(name="add", description="新增一張伺服器自訂故事卡（管理員）")
+    @app_commands.choices(category=STORY_CATEGORY_CHOICES)
+    @app_commands.guild_only()
+    async def story_add(
+        self,
+        interaction: discord.Interaction,
+        category: app_commands.Choice[str],
+        content: app_commands.Range[str, 1, 300],
+    ) -> None:
+        if not await self._require_content_admin(interaction):
+            return
+        assert interaction.guild_id is not None
+        card_id = self.content_store.add_story(
+            interaction.guild_id, category.value, content.strip(), interaction.user.id
+        )
+        await interaction.response.send_message(
+            f"已新增故事卡 #{card_id}（{STORY_CATEGORY_NAMES[category.value]}）：{content.strip()}",
+            ephemeral=True,
+        )
+
+    @story.command(name="list", description="列出本伺服器的自訂故事卡")
+    @app_commands.choices(category=STORY_CATEGORY_CHOICES)
+    @app_commands.guild_only()
+    async def story_list(
+        self,
+        interaction: discord.Interaction,
+        category: app_commands.Choice[str] | None = None,
+    ) -> None:
+        assert interaction.guild_id is not None
+        records = self.content_store.list_story(
+            interaction.guild_id, category.value if category else None
+        )
+        if not records:
+            await interaction.response.send_message("這個伺服器還沒有自訂故事卡。", ephemeral=True)
+            return
+        text = "\n".join(
+            f"#{record.id} [{STORY_CATEGORY_NAMES[record.category]}] {record.content}"
+            for record in records
+        )
+        await self._send_text_or_file(interaction, "自訂故事卡", text, "story_cards.txt")
+
+    @story.command(name="delete", description="刪除一張伺服器自訂故事卡（管理員）")
+    @app_commands.guild_only()
+    async def story_delete(self, interaction: discord.Interaction, card_id: int) -> None:
+        if not await self._require_content_admin(interaction):
+            return
+        assert interaction.guild_id is not None
+        deleted = self.content_store.delete_story(interaction.guild_id, card_id)
+        await interaction.response.send_message(
+            "已刪除。" if deleted else "找不到這個伺服器的該張卡片。", ephemeral=True
+        )
+
+    @story.command(name="export", description="匯出本伺服器的自訂故事牌庫")
+    @app_commands.guild_only()
+    async def story_export(self, interaction: discord.Interaction) -> None:
+        assert interaction.guild_id is not None
+        records = self.content_store.list_story(interaction.guild_id)
+        payload = [
+            {"category": item.category, "content": item.content} for item in records
+        ]
+        await self._send_json(interaction, payload, "story_cards.json")
+
+    @story.command(name="import", description="匯入 JSON 自訂故事牌庫（管理員）")
+    @app_commands.guild_only()
+    async def story_import(
+        self, interaction: discord.Interaction, file: discord.Attachment
+    ) -> None:
+        if not await self._require_content_admin(interaction):
+            return
+        try:
+            payload = json.loads((await file.read()).decode("utf-8-sig"))
+            cards = [
+                (str(item["category"]), str(item["content"]).strip()) for item in payload
+            ]
+            if not cards or len(cards) > 500:
+                raise ValueError
+            if any(category not in STORY_CATEGORY_NAMES or not content for category, content in cards):
+                raise ValueError
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            await interaction.response.send_message(
+                "檔案格式不正確；需要最多 500 筆 `category`、`content` 的 JSON 陣列。",
+                ephemeral=True,
+            )
+            return
+        assert interaction.guild_id is not None
+        count = self.content_store.add_story_many(
+            interaction.guild_id, cards, interaction.user.id
+        )
+        await interaction.response.send_message(f"已匯入 {count} 張故事卡。", ephemeral=True)
+
+    @oracle.command(name="one", description="抽一張 Emoji 神諭卡")
+    @app_commands.choices(source=SOURCE_CHOICES)
+    @app_commands.guild_only()
+    async def oracle_one(
+        self, interaction: discord.Interaction, source: app_commands.Choice[str]
+    ) -> None:
+        await self._draw_oracle(interaction, 1, source.value, ("此刻的訊息",))
+
+    @oracle.command(name="three", description="抽現在、注意、建議三張 Emoji 神諭卡")
+    @app_commands.choices(source=SOURCE_CHOICES)
+    @app_commands.guild_only()
+    async def oracle_three(
+        self, interaction: discord.Interaction, source: app_commands.Choice[str]
+    ) -> None:
+        await self._draw_oracle(interaction, 3, source.value, ("現在", "需要注意", "建議"))
+
+    @oracle.command(name="custom", description="自訂抽 1～10 張 Emoji 神諭卡")
+    @app_commands.choices(source=SOURCE_CHOICES)
+    @app_commands.guild_only()
+    async def oracle_custom(
+        self,
+        interaction: discord.Interaction,
+        count: app_commands.Range[int, 1, 10],
+        source: app_commands.Choice[str],
+    ) -> None:
+        await self._draw_oracle(
+            interaction, count, source.value, tuple(f"第 {index} 張" for index in range(1, count + 1))
+        )
+
+    @oracle.command(name="add", description="加入本伺服器自己的自訂 Emoji 神諭卡（管理員）")
+    @app_commands.choices(category=ORACLE_CATEGORY_CHOICES)
+    @app_commands.guild_only()
+    async def oracle_add(
+        self,
+        interaction: discord.Interaction,
+        emoji: str,
+        display_name: app_commands.Range[str, 1, 80],
+        keywords: app_commands.Range[str, 1, 300],
+        category: app_commands.Choice[str],
+    ) -> None:
+        if not await self._require_content_admin(interaction):
+            return
+        guild_emoji = await self._owned_emoji(interaction, emoji)
+        if guild_emoji is None:
+            return
+        parsed_keywords = tuple(item.strip() for item in re.split(r"[,，、]", keywords) if item.strip())
+        if not 1 <= len(parsed_keywords) <= 10:
+            await interaction.response.send_message("關鍵字請填 1～10 個，並以逗號分隔。", ephemeral=True)
+            return
+        assert interaction.guild_id is not None
+        card_id = self.content_store.add_oracle(
+            interaction.guild_id,
+            guild_emoji.id,
+            guild_emoji.name,
+            guild_emoji.animated,
+            display_name.strip(),
+            category.value,
+            parsed_keywords,
+            interaction.user.id,
+        )
+        await interaction.response.send_message(
+            f"已儲存神諭卡 #{card_id}：{guild_emoji} {display_name.strip()}", ephemeral=True
+        )
+
+    @oracle.command(name="list", description="列出本伺服器的自訂 Emoji 神諭卡")
+    @app_commands.guild_only()
+    async def oracle_list(self, interaction: discord.Interaction) -> None:
+        assert interaction.guild_id is not None
+        records = self.content_store.list_oracle(interaction.guild_id)
+        if not records:
+            await interaction.response.send_message("這個伺服器還沒有自訂 Emoji 神諭卡。", ephemeral=True)
+            return
+        text = "\n".join(
+            f"#{item.id} {item.emoji} {item.display_name}｜{ORACLE_CATEGORY_NAMES.get(item.category, item.category)}｜{'、'.join(item.keywords)}"
+            for item in records
+        )
+        await self._send_text_or_file(interaction, "自訂 Emoji 神諭卡", text, "oracle_cards.txt")
+
+    @oracle.command(name="delete", description="刪除一張自訂 Emoji 神諭卡（管理員）")
+    @app_commands.guild_only()
+    async def oracle_delete(self, interaction: discord.Interaction, card_id: int) -> None:
+        if not await self._require_content_admin(interaction):
+            return
+        assert interaction.guild_id is not None
+        deleted = self.content_store.delete_oracle(interaction.guild_id, card_id)
+        await interaction.response.send_message(
+            "已刪除。" if deleted else "找不到這個伺服器的該張卡片。", ephemeral=True
+        )
+
+    @oracle.command(name="export", description="匯出本伺服器的自訂 Emoji 神諭牌庫")
+    @app_commands.guild_only()
+    async def oracle_export(self, interaction: discord.Interaction) -> None:
+        assert interaction.guild_id is not None
+        records = self.content_store.list_oracle(interaction.guild_id)
+        payload = [
+            {
+                "emoji": item.emoji,
+                "display_name": item.display_name,
+                "category": item.category,
+                "keywords": list(item.keywords),
+            }
+            for item in records
+        ]
+        await self._send_json(interaction, payload, "oracle_cards.json")
+
+    @oracle.command(name="import", description="匯入 JSON Emoji 神諭牌庫（管理員）")
+    @app_commands.guild_only()
+    async def oracle_import(
+        self, interaction: discord.Interaction, file: discord.Attachment
+    ) -> None:
+        if not await self._require_content_admin(interaction):
+            return
+        try:
+            payload = json.loads((await file.read()).decode("utf-8-sig"))
+            if not isinstance(payload, list) or not 1 <= len(payload) <= 200:
+                raise ValueError
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+            await interaction.response.send_message("檔案必須是 1～200 筆卡片的 JSON 陣列。", ephemeral=True)
+            return
+        imported = 0
+        skipped = 0
+        for item in payload:
+            try:
+                emoji_text = str(item["emoji"])
+                display = str(item["display_name"]).strip()
+                category = str(item.get("category", "custom"))
+                keyword_values = item["keywords"]
+                words = tuple(str(word).strip() for word in keyword_values if str(word).strip())
+                if not display or category not in ORACLE_CATEGORY_NAMES or not 1 <= len(words) <= 10:
+                    raise ValueError
+                guild_emoji = await self._find_owned_emoji(interaction, emoji_text)
+                if guild_emoji is None:
+                    raise ValueError
+                assert interaction.guild_id is not None
+                self.content_store.add_oracle(
+                    interaction.guild_id, guild_emoji.id, guild_emoji.name,
+                    guild_emoji.animated, display, category, words, interaction.user.id,
+                )
+                imported += 1
+            except (KeyError, TypeError, ValueError):
+                skipped += 1
+        await interaction.response.send_message(
+            f"已匯入 {imported} 張；略過 {skipped} 筆無效或非本伺服器 Emoji。", ephemeral=True
+        )
+
+    @poker.command(name="create", description="在目前頻道建立一桌")
+    @app_commands.describe(game="選擇遊戲")
+    @app_commands.choices(
+        game=[
+            app_commands.Choice(name="大老二", value="big_two"),
+            app_commands.Choice(name="抽鬼牌", value="old_maid"),
+            app_commands.Choice(name="99", value="ninety_nine"),
+            app_commands.Choice(name="99 Party", value="ninety_nine_party"),
+        ]
+    )
+    @app_commands.guild_only()
+    async def create(
+        self,
+        interaction: discord.Interaction,
+        game: app_commands.Choice[str],
+        hand_size: app_commands.Range[int, 1, 10] = 5,
+        starting_total: app_commands.Range[int, 0, 99] = 50,
+        jokers: bool = False,
+    ) -> None:
+        channel_id = interaction.channel_id
+        if channel_id is None:
+            await interaction.response.send_message("只能在伺服器頻道內建桌。", ephemeral=True)
+            return
+        if channel_id in self.tables:
+            await interaction.response.send_message("這個頻道已經有一桌了。", ephemeral=True)
+            return
+
+        new_game = self._new_game(
+            interaction, game.value, hand_size, starting_total, jokers
+        )
+        new_game.join(interaction.user.id, display_name(interaction.user))
+        session = TableSession(new_game, guild_id=interaction.guild_id or 0)
+        self.tables[channel_id] = session
+        await interaction.response.send_message(
+            embed=self.make_embed(new_game, session),
+            view=TableView(self, channel_id),
+        )
+        session.message = await interaction.original_response()
+        session.message_id = session.message.id
+        self._persist_table(channel_id)
+
+    @poker.command(name="create-thread", description="自動開一個遊戲討論串並建桌")
+    @app_commands.describe(game="選擇遊戲")
+    @app_commands.choices(
+        game=[
+            app_commands.Choice(name="大老二", value="big_two"),
+            app_commands.Choice(name="抽鬼牌", value="old_maid"),
+            app_commands.Choice(name="99", value="ninety_nine"),
+            app_commands.Choice(name="99 Party", value="ninety_nine_party"),
+        ]
+    )
+    @app_commands.guild_only()
+    async def create_thread_table(
+        self,
+        interaction: discord.Interaction,
+        game: app_commands.Choice[str],
+        hand_size: app_commands.Range[int, 1, 10] = 5,
+        starting_total: app_commands.Range[int, 0, 99] = 50,
+        jokers: bool = False,
+    ) -> None:
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "請在一般文字頻道使用這個指令。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        new_game = self._new_game(
+            interaction, game.value, hand_size, starting_total, jokers
+        )
+        new_game.join(interaction.user.id, display_name(interaction.user))
+        try:
+            thread = await channel.create_thread(
+                name=f"🃏 {new_game.kind}｜{display_name(interaction.user)} 的牌桌",
+                type=discord.ChannelType.public_thread,
+                auto_archive_duration=1440,
+                reason="建立卡牌遊戲討論串",
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            await interaction.followup.send(
+                "無法建立討論串。請給我「建立公開討論串」與「在討論串中傳送訊息」權限。",
+                ephemeral=True,
+            )
+            return
+
+        session = TableSession(
+            new_game, guild_id=interaction.guild_id or 0, thread_id=thread.id
+        )
+        self.tables[thread.id] = session
+        session.message = await thread.send(
+            content=f"{interaction.user.mention} 的牌桌已建立！",
+            embed=self.make_embed(new_game, session),
+            view=TableView(self, thread.id),
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+        session.message_id = session.message.id
+        self._persist_table(thread.id)
+        await interaction.followup.send(f"牌桌已開在 {thread.mention}", ephemeral=True)
+
+    @poker.command(name="join", description="加入目前頻道的牌桌")
+    @app_commands.guild_only()
+    async def join_command(self, interaction: discord.Interaction) -> None:
+        await self.join_table(interaction, interaction.channel_id)
+
+    @poker.command(name="leave", description="在開局前離開牌桌")
+    @app_commands.guild_only()
+    async def leave_command(self, interaction: discord.Interaction) -> None:
+        await self.leave_table(interaction, interaction.channel_id)
+
+    @poker.command(name="start", description="由房主開始或再玩一局")
+    @app_commands.guild_only()
+    async def start_command(self, interaction: discord.Interaction) -> None:
+        await self.start_table(interaction, interaction.channel_id)
+
+    @poker.command(name="confirm", description="確認參加即將開始的牌局")
+    @app_commands.guild_only()
+    async def confirm_command(self, interaction: discord.Interaction) -> None:
+        await self.confirm_table(interaction, interaction.channel_id)
+
+    async def set_jokers(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int | None,
+        *,
+        enabled: bool,
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None:
+            await self._error(interaction, "這個頻道目前沒有牌桌。")
+            return
+        game = session.game
+        if not isinstance(game, BigTwoGame):
+            await self._error(interaction, "只有大老二牌桌能設定鬼牌模式。")
+            return
+        if interaction.user.id != game.host_id:
+            await self._error(interaction, "只有房主可以設定鬼牌模式。")
+            return
+        if game.phase is not Phase.LOBBY:
+            await self._error(interaction, "只能在開局前設定鬼牌模式。")
+            return
+        if session.confirming:
+            await self._error(interaction, "玩家確認已開始，鬼牌設定已鎖定。")
+            return
+        game.include_jokers = enabled
+        await self._ack_and_refresh(
+            interaction,
+            session,
+            "已開啟鬼牌模式。" if enabled else "已關閉鬼牌模式。",
+        )
+
+    @poker.command(name="hand", description="私下查看自己的手牌")
+    @app_commands.guild_only()
+    async def hand_command(self, interaction: discord.Interaction) -> None:
+        await self.show_hand(interaction, interaction.channel_id)
+
+    @poker.command(name="draw", description="抽鬼牌：打開目前回合的抽牌選單")
+    @app_commands.guild_only()
+    async def draw_command(self, interaction: discord.Interaction) -> None:
+        channel_id = interaction.channel_id
+        if channel_id is None:
+            await self._error(interaction, "只能在遊戲頻道內抽牌。")
+            return
+        await self.show_old_maid_picker(interaction, channel_id)
+
+    @poker.command(name="table", description="查看目前牌桌狀態")
+    @app_commands.guild_only()
+    async def table_command(self, interaction: discord.Interaction) -> None:
+        session = self._session(interaction.channel_id)
+        if session is None:
+            await interaction.response.send_message("這個頻道目前沒有牌桌。", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            embed=self.make_embed(session.game, session),
+            ephemeral=True,
+        )
+
+    @poker.command(name="flip", description="掀翻牌桌：立刻中斷遊戲，但保留頻道或討論串")
+    @app_commands.guild_only()
+    async def flip_command(self, interaction: discord.Interaction) -> None:
+        await self.end_table(interaction, interaction.channel_id, delete_thread=False, flipped=True)
+
+    @poker.command(name="forget", description="遺忘它吧：中斷遊戲並刪除目前的遊戲討論串")
+    @app_commands.guild_only()
+    async def forget_command(self, interaction: discord.Interaction) -> None:
+        await self.end_table(interaction, interaction.channel_id, delete_thread=True, flipped=True)
+
+    @poker.command(name="close", description="由房主關閉目前牌桌")
+    @app_commands.guild_only()
+    async def close_command(self, interaction: discord.Interaction) -> None:
+        await self.close_table(interaction, interaction.channel_id)
+
+    async def join_table(self, interaction: discord.Interaction, channel_id: int | None) -> None:
+        session = self._session(channel_id)
+        if session is None:
+            await self._error(interaction, "這個頻道目前沒有牌桌。")
+            return
+        try:
+            async with session.lock:
+                if session.confirming:
+                    raise GameError("正在等待玩家確認，現在不能加入；請等下一局。")
+                session.game.join(interaction.user.id, display_name(interaction.user))
+                await self._ack_and_refresh(interaction, session, "已加入牌桌。")
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def leave_table(self, interaction: discord.Interaction, channel_id: int | None) -> None:
+        session = self._session(channel_id)
+        if session is None:
+            await self._error(interaction, "這個頻道目前沒有牌桌。")
+            return
+        try:
+            async with session.lock:
+                if session.confirming:
+                    raise GameError("正在等待玩家確認，現在不能離開；需要中斷請使用掀翻牌桌。")
+                session.game.leave(interaction.user.id)
+                if not session.game.players:
+                    if channel_id is not None:
+                        self.tables.pop(channel_id, None)
+                        self.session_store.delete(channel_id)
+                    if interaction.message is not None:
+                        await interaction.response.edit_message(
+                            content="牌桌已關閉（沒有玩家）。", embed=None, view=None
+                        )
+                    else:
+                        await interaction.response.send_message("已離開，牌桌同時關閉。", ephemeral=True)
+                        if session.message is not None:
+                            await session.message.edit(
+                                content="牌桌已關閉（沒有玩家）。", embed=None, view=None
+                            )
+                    return
+                await self._ack_and_refresh(interaction, session, "已離開牌桌。")
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def start_table(self, interaction: discord.Interaction, channel_id: int | None) -> None:
+        session = self._session(channel_id)
+        if session is None:
+            await self._error(interaction, "這個頻道目前沒有牌桌。")
+            return
+        try:
+            async with session.lock:
+                session.game.validate_start(interaction.user.id)
+                if session.confirming:
+                    raise GameError("已經在等待玩家確認。")
+                session.confirming = True
+                session.ready_ids.clear()
+                await self._ack_and_refresh(
+                    interaction,
+                    session,
+                    "已請所有玩家確認；全員確認後會自動發牌。",
+                )
+                channel = interaction.channel
+                if channel is not None:
+                    mentions = " ".join(f"<@{player.user_id}>" for player in session.game.players)
+                    await channel.send(
+                        f"{mentions}\n請按牌桌上的「確認參加」，或使用 `/card poker confirm`。",
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def confirm_table(self, interaction: discord.Interaction, channel_id: int | None) -> None:
+        session = self._session(channel_id)
+        if session is None:
+            await self._error(interaction, "這個頻道目前沒有牌桌。")
+            return
+        try:
+            async with session.lock:
+                if not session.confirming:
+                    raise GameError("目前沒有進行中的玩家確認，請房主重新按「開始確認」。")
+                player_ids = {player.user_id for player in session.game.players}
+                if interaction.user.id not in player_ids:
+                    raise GameError("你不在這桌。")
+                if interaction.user.id in session.ready_ids:
+                    raise GameError("你已經確認過了。")
+
+                session.ready_ids.add(interaction.user.id)
+                remaining = player_ids - session.ready_ids
+                if remaining:
+                    await self._ack_and_refresh(
+                        interaction,
+                        session,
+                        f"確認完成，還有 {len(remaining)} 位玩家尚未確認。",
+                    )
+                    return
+
+                session.game.start(session.game.host_id)
+                session.confirming = False
+                session.ready_ids.clear()
+                await self._ack_and_refresh(interaction, session, "全員確認，牌局開始！")
+                await self._announce_order(session, interaction.channel)
+                if channel_id is not None:
+                    self._persist_table(channel_id)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def close_table(self, interaction: discord.Interaction, channel_id: int | None) -> None:
+        await self.end_table(interaction, channel_id, delete_thread=False, flipped=False)
+
+    async def end_table(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int | None,
+        *,
+        delete_thread: bool,
+        flipped: bool,
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None:
+            await self._error(interaction, "這個頻道目前沒有牌桌。")
+            return
+        player_ids = {player.user_id for player in session.game.players}
+        if flipped and not delete_thread:
+            if interaction.user.id not in player_ids:
+                await self._error(interaction, "只有這桌的玩家可以掀翻牌桌。")
+                return
+        elif interaction.user.id != session.game.host_id:
+            await self._error(interaction, "只有房主可以關桌或刪除遊戲討論串。")
+            return
+        assert channel_id is not None
+        if session.message is None:
+            session.message = await self._partial_message(channel_id, session.message_id)
+        if session.order_message is None and session.order_message_id is not None:
+            session.order_message = await self._partial_message(
+                channel_id, session.order_message_id
+            )
+        if delete_thread:
+            channel = interaction.channel
+            if not isinstance(channel, discord.Thread) or session.thread_id != channel.id:
+                await self._error(interaction, "「遺忘它吧」只能在自動建立的遊戲討論串內使用。")
+                return
+            await interaction.response.defer(ephemeral=True)
+            await self._unpin_order(session)
+            try:
+                await channel.delete(reason="房主使用「遺忘它吧」")
+            except (discord.Forbidden, discord.HTTPException):
+                await interaction.followup.send(
+                    "我無法刪除這個討論串，請給我管理討論串權限。",
+                    ephemeral=True,
+                )
+                return
+            self.tables.pop(channel_id, None)
+            self.session_store.delete(channel_id)
+            return
+
+        self.tables.pop(channel_id, None)
+        self.session_store.delete(channel_id)
+        await self._unpin_order(session)
+        closed_text = "(╯°□°）╯︵ ┻━┻ 牌桌已被房主掀翻，遊戲立刻中斷。" if flipped else "牌桌已由房主關閉。"
+        if interaction.message is not None:
+            await interaction.response.edit_message(content=closed_text, embed=None, view=None)
+        else:
+            await interaction.response.send_message(closed_text, ephemeral=True)
+            if session.message is not None:
+                await session.message.edit(content=closed_text, embed=None, view=None)
+
+    async def show_hand(self, interaction: discord.Interaction, channel_id: int | None) -> None:
+        session = self._session(channel_id)
+        if session is None:
+            await self._error(interaction, "這個頻道目前沒有牌桌。")
+            return
+        try:
+            hand = session.game.hand(interaction.user.id)
+        except GameError as error:
+            await self._error(interaction, str(error))
+            return
+        if session.game.phase is Phase.LOBBY:
+            await self._error(interaction, "牌局還沒開始。")
+            return
+        await interaction.response.send_message(f"你的手牌：\n{cards_text(hand)}", ephemeral=True)
+
+    async def show_big_two_picker(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, BigTwoGame):
+            await self._error(interaction, "這不是大老二牌桌。")
+            return
+        game = session.game
+        try:
+            game._require_turn(interaction.user.id)
+            hand = game.hand(interaction.user.id)
+        except GameError as error:
+            await self._error(interaction, str(error))
+            return
+        await interaction.response.send_message(
+            f"你的手牌：\n{cards_text(hand)}\n\n選好後送出：",
+            view=BigTwoHandView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def submit_big_two_play(
+        self, interaction: discord.Interaction, channel_id: int, values: list[str]
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, BigTwoGame):
+            await self._error(interaction, "牌桌已經不存在。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.play(interaction.user.id, values)
+                await interaction.response.edit_message(content=message, view=None)
+                await self._after_action(session, channel_id, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def show_ninety_nine_picker(
+        self, interaction: discord.Interaction, channel_id: int
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, NinetyNineGame):
+            await self._error(interaction, "這不是 99 牌桌。")
+            return
+        game = session.game
+        try:
+            game._require_turn(interaction.user.id)
+            moves = game.legal_moves(interaction.user.id)
+        except GameError as error:
+            await self._error(interaction, str(error))
+            return
+        if not moves:
+            await self._error(interaction, "你沒有合法牌可出；系統將在回合更新時淘汰你。")
+            return
+        await interaction.response.send_message(
+            f"中央點數：**{game.total}**\n你的手牌：\n{cards_text(game.hand(interaction.user.id))}",
+            view=NinetyNineHandView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def submit_ninety_nine_play(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        card_code: str,
+        operation: str,
+        target_id: int | None = None,
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, NinetyNineGame):
+            await self._error(interaction, "牌桌已經不存在。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.play(
+                    interaction.user.id, card_code, operation, target_id
+                )
+                await interaction.response.edit_message(content=message, view=None)
+                await self._after_action(session, channel_id, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def pass_big_two(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, BigTwoGame):
+            await self._error(interaction, "這不是大老二牌桌。")
+            return
+        try:
+            async with session.lock:
+                session.game.pass_turn(interaction.user.id)
+                await self._ack_and_refresh(interaction, session, "已 Pass。")
+                await self._announce_turn(session, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def show_old_maid_picker(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, OldMaidGame):
+            await self._error(interaction, "這不是抽鬼牌牌桌。")
+            return
+        game = session.game
+        if game.phase is not Phase.PLAYING or interaction.user.id != game.current_player_id:
+            current = game.player_name(game.current_player_id) if game.phase is Phase.PLAYING else "無"
+            await self._error(interaction, f"還沒輪到你，現在是 {current}。")
+            return
+        target_id = game.target_player_id
+        await interaction.response.send_message(
+            f"從 {game.player_name(target_id)} 的 {len(game.hands[target_id])} 張牌中選一張：",
+            view=OldMaidDrawView(
+                self,
+                channel_id,
+                interaction.user.id,
+                target_id,
+                len(game.hands[target_id]),
+                game.turn_token,
+            ),
+            ephemeral=True,
+        )
+
+    async def submit_old_maid_draw(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        target_id: int,
+        card_index: int,
+        turn_token: int,
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, OldMaidGame):
+            await self._error(interaction, "牌桌已經不存在。")
+            return
+        try:
+            async with session.lock:
+                card, made_pair = session.game.draw(
+                    interaction.user.id, target_id, card_index, turn_token
+                )
+                detail = f"你抽到 {card.label}。"
+                if made_pair:
+                    detail += " 已自動丟棄這一對！"
+                await interaction.response.edit_message(content=detail, view=None)
+                if made_pair and interaction.channel is not None:
+                    await interaction.channel.send(
+                        f"{interaction.user.mention} 已丟棄一對牌。",
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                await self._after_action(session, channel_id, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def _create_direct_table(
+        self,
+        interaction: discord.Interaction,
+        game: CardGame,
+        location: str,
+    ) -> None:
+        game.join(interaction.user.id, display_name(interaction.user))
+        if location == "channel":
+            channel_id = interaction.channel_id
+            if channel_id is None:
+                await interaction.response.send_message(
+                    "只能在伺服器頻道內建桌。", ephemeral=True
+                )
+                return
+            if channel_id in self.tables:
+                await interaction.response.send_message(
+                    "這個頻道已經有一桌了。", ephemeral=True
+                )
+                return
+            session = TableSession(game, guild_id=interaction.guild_id or 0)
+            self.tables[channel_id] = session
+            await interaction.response.send_message(
+                embed=self.make_embed(game, session), view=TableView(self, channel_id)
+            )
+            session.message = await interaction.original_response()
+            session.message_id = session.message.id
+            self._persist_table(channel_id)
+            return
+
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "請在一般文字頻道使用自動開討論串。", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            thread = await channel.create_thread(
+                name=f"{game.kind}｜{display_name(interaction.user)} 的牌桌",
+                type=discord.ChannelType.public_thread,
+                auto_archive_duration=1440,
+                reason="建立卡牌遊戲討論串",
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            await interaction.followup.send(
+                "無法建立討論串。請給我建立公開討論串與在討論串傳訊息的權限。",
+                ephemeral=True,
+            )
+            return
+        session = TableSession(
+            game, guild_id=interaction.guild_id or 0, thread_id=thread.id
+        )
+        self.tables[thread.id] = session
+        session.message = await thread.send(
+            content=f"{interaction.user.mention} 的牌桌已建立！",
+            embed=self.make_embed(game, session),
+            view=TableView(self, thread.id),
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+        session.message_id = session.message.id
+        self._persist_table(thread.id)
+        await interaction.followup.send(f"牌桌已開在 {thread.mention}", ephemeral=True)
+
+    async def _create_tarot(
+        self,
+        interaction: discord.Interaction,
+        spread: TarotSpread,
+        location: str,
+        reversals: bool,
+        major_only: bool,
+        question: str | None,
+    ) -> None:
+        reading = TarotSession(
+            interaction.user.id,
+            spread,
+            question.strip() if question else None,
+            reversals,
+            major_only,
+        )
+        if location == "channel":
+            channel_id = interaction.channel_id
+            if channel_id is None:
+                await interaction.response.send_message(
+                    "只能在伺服器頻道內建立塔羅牌局。", ephemeral=True
+                )
+                return
+            if channel_id in self.tarot_sessions or channel_id in self.tables:
+                await interaction.response.send_message(
+                    "這個頻道已經有進行中的卡牌活動。", ephemeral=True
+                )
+                return
+            session = TarotTableSession(reading, guild_id=interaction.guild_id or 0)
+            self.tarot_sessions[channel_id] = session
+            await interaction.response.send_message(
+                embed=self._tarot_embed(reading), view=TarotView(self, channel_id)
+            )
+            session.message = await interaction.original_response()
+            session.message_id = session.message.id
+            self._persist_tarot(channel_id)
+            return
+
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "請在一般文字頻道使用自動開討論串。", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            thread = await channel.create_thread(
+                name=f"塔羅｜{spread.name}｜{display_name(interaction.user)}",
+                type=discord.ChannelType.public_thread,
+                auto_archive_duration=1440,
+                reason="建立塔羅牌局討論串",
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            await interaction.followup.send(
+                "無法建立討論串。請給我建立公開討論串與在討論串傳訊息的權限。",
+                ephemeral=True,
+            )
+            return
+        session = TarotTableSession(
+            reading,
+            guild_id=interaction.guild_id or 0,
+            thread_id=thread.id,
+        )
+        self.tarot_sessions[thread.id] = session
+        session.message = await thread.send(
+            content=f"{interaction.user.mention} 的塔羅牌局已建立。",
+            embed=self._tarot_embed(reading),
+            view=TarotView(self, thread.id),
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+        session.message_id = session.message.id
+        self._persist_tarot(thread.id)
+        await interaction.followup.send(f"塔羅牌局已開在 {thread.mention}", ephemeral=True)
+
+    async def tarot_action(
+        self, interaction: discord.Interaction, channel_id: int, action: str
+    ) -> None:
+        session = self.tarot_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這個牌局已不存在。")
+            return
+        try:
+            async with session.lock:
+                reading = session.reading
+                notice = ""
+                if action == "shuffle":
+                    reading.shuffle()
+                    notice = "已重新洗牌。"
+                elif action == "cut":
+                    reading.cut()
+                    notice = "已完成切牌。"
+                elif action == "begin":
+                    reading.begin()
+                    notice = "牌組順序已鎖定，現在可以抽第一張。"
+                elif action == "draw":
+                    drawn = reading.draw()
+                    notice = f"抽到 {drawn.card.name_zh}{'・逆位' if drawn.reversed else '・正位'}。"
+                elif action == "restart":
+                    reading.reset()
+                    notice = "已重新開始一副全新的牌局。"
+                elif action == "cancel":
+                    self.tarot_sessions.pop(channel_id, None)
+                    self.session_store.delete(channel_id)
+                    await interaction.response.edit_message(
+                        content="塔羅牌局已取消。", embed=None, view=None
+                    )
+                    return
+                await interaction.response.edit_message(
+                    embed=self._tarot_embed(reading, notice),
+                    view=TarotView(self, channel_id),
+                )
+                self._persist_tarot(channel_id)
+        except ValueError as error:
+            await self._error(interaction, str(error))
+
+    @staticmethod
+    def _tarot_embed(reading: TarotSession, notice: str = "") -> discord.Embed:
+        embed = discord.Embed(title=f"塔羅｜{reading.spread.name}", color=0x6C3483)
+        details = []
+        if reading.question:
+            details.append(f"**問題／主題：** {reading.question}")
+        details.append(f"牌組：{'僅大阿爾克那 22 張' if reading.major_only else '完整 78 張'}")
+        details.append(f"方向：{'使用正逆位' if reading.use_reversals else '全部正位'}")
+        if notice:
+            details.append(f"**{notice}**")
+        embed.description = "\n".join(details)
+
+        # The rule disclosure appears while opening/configuring the reading. Once
+        # drawing starts, it is removed instead of being repeated on every draw.
+        if not reading.started:
+            embed.add_field(
+                name="本局規則體系",
+                value=(
+                    "Rider–Waite–Smith（RWS）主流關鍵字。牌義綜合歷史 RWS "
+                    "與現代常見教學共識；逆位視為受阻、減弱、內化或失衡，"
+                    "不作單一網站式的唯一斷言。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="牌陣",
+                value=f"```\n{reading.spread.layout}\n```",
+                inline=False,
+            )
+
+        for index, drawn in enumerate(reading.drawn):
+            position = reading.spread.positions[index]
+            orientation = "逆位" if drawn.reversed else "正位"
+            meanings = drawn.card.reversed if drawn.reversed else drawn.card.upright
+            embed.add_field(
+                name=f"{index + 1}. {position.name}｜{drawn.card.name_zh}・{orientation}",
+                value=f"{position.description}\n牌義：{'、'.join(meanings)}",
+                inline=False,
+            )
+
+        if reading.completed:
+            embed.set_footer(text="牌陣完成。牌義是象徵性參考，不是確定預言。")
+        elif reading.started:
+            position = reading.spread.positions[len(reading.drawn)]
+            embed.add_field(
+                name=f"下一張：{position.name}",
+                value=position.description,
+                inline=False,
+            )
+            embed.set_footer(
+                text=f"進度 {len(reading.drawn)} / {len(reading.spread.positions)}"
+            )
+        else:
+            embed.set_footer(text="可先洗牌或切牌，再按開始抽牌。")
+        return embed
+
+    async def _draw_story_preset(
+        self, interaction: discord.Interaction, preset: str, source: str
+    ) -> None:
+        title, counts = STORY_PRESETS[preset]
+        await self._draw_story(interaction, title, counts, source)
+
+    async def _draw_story(
+        self,
+        interaction: discord.Interaction,
+        title: str,
+        counts: dict[str, int],
+        source: str,
+    ) -> None:
+        assert interaction.guild_id is not None
+        records = self.content_store.list_story(interaction.guild_id)
+        custom: dict[str, list[str]] = {category: [] for category in STORY_CATEGORY_NAMES}
+        for record in records:
+            custom.setdefault(record.category, []).append(record.content)
+        try:
+            drawn = draw_story_cards(counts, source, custom)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+
+        embed = discord.Embed(title=f"故事卡｜{title}", color=0x9B59B6)
+        for category, cards in drawn.items():
+            embed.add_field(
+                name=STORY_CATEGORY_NAMES[category],
+                value="\n".join(f"• {card}" for card in cards),
+                inline=False,
+            )
+        embed.set_footer(text="故事由玩家自由發展；機器人不會代寫內容")
+        channel = interaction.channel
+        if isinstance(channel, discord.Thread):
+            await interaction.response.send_message(embed=embed)
+            return
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(embed=embed)
+            return
+
+        await interaction.response.defer(thinking=True)
+        try:
+            thread = await channel.create_thread(
+                name=f"故事卡｜{display_name(interaction.user)}",
+                type=discord.ChannelType.public_thread,
+                auto_archive_duration=1440,
+                reason="建立故事卡討論串",
+            )
+            await thread.send(
+                content=f"{interaction.user.mention} 抽出的故事靈感：",
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+            await interaction.edit_original_response(content=f"故事卡已開在 {thread.mention}。")
+        except (discord.Forbidden, discord.HTTPException):
+            embed.description = "我沒有建立討論串的權限，因此改在目前頻道顯示。"
+            await interaction.edit_original_response(content=None, embed=embed)
+
+    async def _draw_oracle(
+        self,
+        interaction: discord.Interaction,
+        count: int,
+        source: str,
+        positions: tuple[str, ...],
+    ) -> None:
+        assert interaction.guild_id is not None
+        assert interaction.guild is not None
+        records = self.content_store.list_oracle(interaction.guild_id)
+        valid_ids = {emoji.id for emoji in interaction.guild.emojis}
+        custom = [record for record in records if record.emoji_id in valid_ids]
+        if records and any(record.emoji_id not in valid_ids for record in records):
+            try:
+                fetched = await interaction.guild.fetch_emojis()
+                valid_ids = {emoji.id for emoji in fetched}
+                custom = [record for record in records if record.emoji_id in valid_ids]
+            except (discord.Forbidden, discord.HTTPException):
+                custom = []
+        try:
+            drawn = draw_oracle_cards(count, source, custom)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        embed = discord.Embed(title="Emoji 神諭", color=0xF1C40F)
+        for position, card in zip(positions, drawn, strict=True):
+            if isinstance(card, OracleCard):
+                emoji, name, category, keywords = (
+                    card.emoji, card.name, card.category, card.keywords
+                )
+            else:
+                assert isinstance(card, OracleRecord)
+                emoji, name, category, keywords = (
+                    card.emoji, card.display_name, card.category, card.keywords
+                )
+            category_name = ORACLE_CATEGORY_NAMES.get(category, category)
+            embed.add_field(
+                name=position,
+                value=f"{emoji} **{name}**（{category_name}）\n{'、'.join(keywords)}",
+                inline=False,
+            )
+        embed.set_footer(text="牌義是靈感提示，不代表預測或保證")
+        await interaction.response.send_message(embed=embed)
+
+    @staticmethod
+    async def _require_content_admin(interaction: discord.Interaction) -> bool:
+        member = interaction.user
+        if not isinstance(member, discord.Member) or not member.guild_permissions.manage_guild:
+            await interaction.response.send_message(
+                "只有具備「管理伺服器」權限的成員能修改自訂牌庫。", ephemeral=True
+            )
+            return False
+        return True
+
+    async def _find_owned_emoji(
+        self, interaction: discord.Interaction, emoji_text: str
+    ) -> discord.Emoji | None:
+        match = CUSTOM_EMOJI_RE.fullmatch(emoji_text.strip())
+        if match is None or interaction.guild is None:
+            return None
+        emoji_id = int(match.group(3))
+        found = discord.utils.get(interaction.guild.emojis, id=emoji_id)
+        if found is not None:
+            return found
+        try:
+            emojis = await interaction.guild.fetch_emojis()
+        except (discord.Forbidden, discord.HTTPException):
+            return None
+        return discord.utils.get(emojis, id=emoji_id)
+
+    async def _owned_emoji(
+        self, interaction: discord.Interaction, emoji_text: str
+    ) -> discord.Emoji | None:
+        emoji = await self._find_owned_emoji(interaction, emoji_text)
+        if emoji is None:
+            await interaction.response.send_message(
+                "請貼上這個伺服器自己的自訂 Emoji；外部伺服器或 Unicode Emoji 不能加入自訂牌庫。",
+                ephemeral=True,
+            )
+        return emoji
+
+    @staticmethod
+    async def _send_text_or_file(
+        interaction: discord.Interaction, title: str, text: str, filename: str
+    ) -> None:
+        if len(text) <= 1800:
+            await interaction.response.send_message(f"**{title}**\n{text}", ephemeral=True)
+            return
+        data = io.BytesIO(text.encode("utf-8"))
+        await interaction.response.send_message(
+            title, file=discord.File(data, filename=filename), ephemeral=True
+        )
+
+    @staticmethod
+    async def _send_json(
+        interaction: discord.Interaction, payload: object, filename: str
+    ) -> None:
+        encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        await interaction.response.send_message(
+            file=discord.File(io.BytesIO(encoded), filename=filename), ephemeral=True
+        )
+
+    def make_embed(self, game: CardGame, session: TableSession | None = None) -> discord.Embed:
+        colors = {Phase.LOBBY: 0x5865F2, Phase.PLAYING: 0x2ECC71, Phase.FINISHED: 0xF1C40F}
+        embed = discord.Embed(title=f"🃏 {game.kind}", color=colors[game.phase])
+        player_lines = []
+        for player in game.players:
+            marker = "👑 " if player.user_id == game.host_id else ""
+            if game.phase is Phase.LOBBY:
+                ready = ""
+                if session is not None and session.confirming:
+                    ready = "✅ " if player.user_id in session.ready_ids else "⏳ "
+                player_lines.append(f"{ready}{marker}{player.name}")
+            else:
+                amount = len(game.hands.get(player.user_id, []))
+                player_lines.append(f"{marker}{player.name} — {amount} 張")
+        embed.add_field(name="玩家", value="\n".join(player_lines) or "尚無玩家", inline=False)
+
+        if game.phase is Phase.LOBBY:
+            needed = f"{game.min_players}～{game.max_players} 人"
+            if session is not None and session.confirming:
+                embed.description = f"正在確認玩家（{needed}）；全員確認後自動發牌。"
+            else:
+                embed.description = f"等待加入中（{needed}）。房主按「開始確認」。"
+            if isinstance(game, BigTwoGame):
+                embed.add_field(
+                    name="鬼牌模式",
+                    value="小王、大王已加入" if game.include_jokers else "不使用鬼牌",
+                    inline=False,
+                )
+            elif isinstance(game, NinetyNineGame):
+                embed.add_field(
+                    name="本局設定",
+                    value=(
+                        f"起手 {game.hand_size} 張｜中央從 {game.starting_total} 開始｜"
+                        f"{'加入兩張鬼牌' if game.include_jokers else '不使用鬼牌'}｜"
+                        f"{'追加 Party 規則' if game.party_mode else '一般規則'}"
+                    ),
+                    inline=False,
+                )
+        elif isinstance(game, BigTwoGame):
+            if game.phase is Phase.PLAYING:
+                embed.description = f"輪到 **{game.player_name(game.current_player_id)}**"
+                table = (
+                    f"{game.current_combo.category_name}：{cards_text(game.current_cards)}"
+                    if game.current_combo
+                    else "新一輪，可出任意有效牌型"
+                )
+                embed.add_field(name="桌面", value=table, inline=False)
+            else:
+                assert game.winner_id is not None
+                embed.description = f"🎉 **{game.player_name(game.winner_id)}** 獲勝！"
+        elif isinstance(game, NinetyNineGame):
+            if game.phase is Phase.PLAYING:
+                embed.description = (
+                    f"中央點數：**{game.total}**\n"
+                    f"輪到 **{game.player_name(game.current_player_id)}**"
+                )
+                if game.top_card is not None:
+                    embed.add_field(name="上一張", value=game.top_card.label, inline=False)
+                if game.eliminated_ids:
+                    embed.add_field(
+                        name="已淘汰",
+                        value="、".join(game.player_name(user_id) for user_id in game.eliminated_ids),
+                        inline=False,
+                    )
+            elif game.winner_id is not None:
+                embed.description = f"**{game.player_name(game.winner_id)}** 是 99 最終贏家！"
+        else:
+            if game.phase is Phase.PLAYING:
+                embed.description = (
+                    f"輪到 **{game.player_name(game.current_player_id)}** 從 "
+                    f"**{game.player_name(game.target_player_id)}** 手中抽牌"
+                )
+                embed.add_field(name="已丟棄", value=f"{game.discarded_pairs} 對", inline=False)
+            elif game.loser_id is not None:
+                embed.description = f"👻 **{game.player_name(game.loser_id)}** 拿到鬼牌，輸了這局。"
+            else:
+                embed.description = "這局平手。"
+
+        if game.log:
+            embed.add_field(name="最近動作", value="\n".join(game.log[-4:]), inline=False)
+        embed.set_footer(text="手牌只會透過私人訊息顯示 • /card poker table 查看狀態")
+        return embed
+
+    async def _ack_and_refresh(
+        self, interaction: discord.Interaction, session: TableSession, message: str
+    ) -> None:
+        await interaction.response.send_message(message, ephemeral=True)
+        assert interaction.channel_id is not None
+        await self._refresh(session, interaction.channel_id)
+
+    async def _refresh(self, session: TableSession, channel_id: int) -> None:
+        self._persist_table(channel_id)
+        if session.message is None:
+            session.message = await self._partial_message(channel_id, session.message_id)
+        if session.message is not None:
+            try:
+                await session.message.edit(
+                    embed=self.make_embed(session.game, session),
+                    view=TableView(self, channel_id),
+                )
+            except discord.NotFound:
+                session.message = None
+
+    @staticmethod
+    async def _error(interaction: discord.Interaction, message: str) -> None:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+    def _session(self, channel_id: int | None) -> TableSession | None:
+        return self.tables.get(channel_id) if channel_id is not None else None
+
+    def _new_game(
+        self,
+        interaction: discord.Interaction,
+        game_value: str,
+        hand_size: int = 5,
+        starting_total: int = 50,
+        jokers: bool = False,
+        mode: str = "normal",
+    ) -> CardGame:
+        if game_value == "big_two":
+            return BigTwoGame(interaction.user.id, include_jokers=jokers)
+        if game_value in {"ninety_nine", "ninety_nine_party"}:
+            return NinetyNineGame(
+                interaction.user.id,
+                hand_size=hand_size,
+                starting_total=starting_total,
+                include_jokers=jokers,
+                party_mode=game_value == "ninety_nine_party" or mode in {"party", "party_mod"},
+            )
+        return OldMaidGame(interaction.user.id)
+
+    async def _announce_order(
+        self,
+        session: TableSession,
+        channel: discord.abc.Messageable | None,
+    ) -> None:
+        if channel is None:
+            return
+        await self._unpin_order(session)
+        order = "\n".join(
+            f"{index}. <@{player.user_id}>" for index, player in enumerate(session.game.players, 1)
+        )
+        current_id = session.game.current_player_id
+        if isinstance(session.game, BigTwoGame):
+            extra = "持有 ♣3，請先出牌。"
+        elif isinstance(session.game, NinetyNineGame):
+            extra = "請先出牌。"
+        else:
+            extra = "請先抽牌。"
+        session.order_message = await channel.send(
+            f"**本局隨機玩家順序**\n{order}\n\n輪到 <@{current_id}>：{extra}",
+            view=TableView(self, session.message.channel.id) if session.message is not None else None,
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+        session.order_message_id = session.order_message.id
+        try:
+            await session.order_message.pin(reason="釘選本局玩家順序")
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            await channel.send("⚠️ 我沒有釘選訊息權限，因此無法釘選玩家順序。")
+
+    async def _announce_turn(
+        self,
+        session: TableSession,
+        channel: discord.abc.Messageable | None,
+    ) -> None:
+        if channel is None or session.game.phase is not Phase.PLAYING:
+            return
+        action = (
+            "請出牌。"
+            if isinstance(session.game, (BigTwoGame, NinetyNineGame))
+            else "請抽牌。"
+        )
+        await channel.send(
+            f"輪到 <@{session.game.current_player_id}>，{action}",
+            view=TableView(self, session.message.channel.id) if session.message is not None else None,
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+
+    async def _after_action(
+        self,
+        session: TableSession,
+        channel_id: int,
+        channel: discord.abc.Messageable | None,
+    ) -> None:
+        await self._refresh(session, channel_id)
+        if session.game.phase is Phase.FINISHED:
+            await self._unpin_order(session)
+            self._persist_table(channel_id)
+        else:
+            await self._announce_turn(session, channel)
+
+    async def _unpin_order(self, session: TableSession) -> None:
+        if session.order_message is None and session.order_message_id is not None:
+            channel_id = session.thread_id
+            if channel_id is None and session.message is not None:
+                channel_id = session.message.channel.id
+            if channel_id is not None:
+                session.order_message = await self._partial_message(
+                    channel_id, session.order_message_id
+                )
+        if session.order_message is None:
+            return
+        try:
+            await session.order_message.unpin(reason="牌局已結束")
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+        session.order_message = None
+        session.order_message_id = None
+
+
+class CardPartyBot(commands.Bot):
+    INTRODUCTION = (
+        "嗨！我是 Oreno Tong，我目前在線上。\n"
+        "使用 `/card poker` 可以快速建立撲克牌局，`/card tarot` 可以建立塔羅牌局，"
+        "`/card story` 可以抽故事靈感，`/card oracle` 可以抽 Emoji 神諭。"
+    )
+
+    def __init__(self) -> None:
+        super().__init__(command_prefix=commands.when_mentioned, intents=discord.Intents.default())
+        self._cleaned_guild_ids: set[int] = set()
+        self.interaction_server: InteractionServer | None = None
+
+    async def setup_hook(self) -> None:
+        cog = CardsCog(self)
+        await self.add_cog(cog)
+        restored = cog.restore_sessions()
+        if restored:
+            print(f"Restored {restored} saved card session(s).")
+        # Global registration makes commands available when other people invite the bot.
+        await self.tree.sync()
+        http_enabled = os.getenv("ENABLE_HTTP_INTERACTIONS", "1").lower() not in {
+            "0", "false", "no", "off",
+        }
+        if http_enabled:
+            public_key = os.getenv("DISCORD_PUBLIC_KEY", "").strip()
+            if not public_key:
+                public_key = (await self.application_info()).verify_key
+            self.interaction_server = InteractionServer(self, public_key)
+            host = os.getenv("INTERACTIONS_HOST", "0.0.0.0")
+            port = int(os.getenv("PORT", os.getenv("INTERACTIONS_PORT", "8080")))
+            await self.interaction_server.start(host, port)
+            print(f"HTTP interactions listening on {host}:{port}/interactions")
+
+    async def on_ready(self) -> None:
+        assert self.user is not None
+        print(f"Logged in as {self.user} ({self.user.id})")
+        # Older versions copied every global command into each guild for immediate
+        # updates. Once the global copy propagated, Discord displayed both entries.
+        # Remove those stale guild-scoped copies and keep one global command set.
+        for guild in self.guilds:
+            await self._clear_guild_commands(guild)
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        await self._clear_guild_commands(guild)
+
+    async def on_message(self, message: discord.Message) -> None:
+        # Discord still provides message content for messages that directly mention
+        # the bot, so this works without enabling the privileged Message Content Intent.
+        if (
+            self.user is not None
+            and not message.author.bot
+            and self.user in message.mentions
+        ):
+            await message.reply(self.INTRODUCTION, mention_author=False)
+
+        # Preserve discord.py's normal prefix-command handling for future additions.
+        await self.process_commands(message)
+
+    async def close(self) -> None:
+        if self.interaction_server is not None:
+            await self.interaction_server.close()
+        await super().close()
+
+    async def _clear_guild_commands(self, guild: discord.abc.Snowflake) -> None:
+        if guild.id in self._cleaned_guild_ids:
+            return
+        guild_object = discord.Object(id=guild.id)
+        self.tree.clear_commands(guild=guild_object)
+        await self.tree.sync(guild=guild_object)
+        self._cleaned_guild_ids.add(guild.id)
+        print(f"Removed duplicate guild /card commands from guild {guild.id}")

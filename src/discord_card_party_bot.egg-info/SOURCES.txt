@@ -1,0 +1,14 @@
+README.md
+pyproject.toml
+src/card_party_bot/__init__.py
+src/card_party_bot/__main__.py
+src/card_party_bot/cards.py
+src/card_party_bot/discord_app.py
+src/card_party_bot/games.py
+src/discord_card_party_bot.egg-info/PKG-INFO
+src/discord_card_party_bot.egg-info/SOURCES.txt
+src/discord_card_party_bot.egg-info/dependency_links.txt
+src/discord_card_party_bot.egg-info/requires.txt
+src/discord_card_party_bot.egg-info/top_level.txt
+tests/test_discord_commands.py
+tests/test_games.py

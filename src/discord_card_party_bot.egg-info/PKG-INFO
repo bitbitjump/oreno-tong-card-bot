@@ -1,0 +1,107 @@
+Metadata-Version: 2.4
+Name: discord-card-party-bot
+Version: 0.1.0
+Summary: A Discord channel bot for Big Two and Old Maid
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: discord.py<3,>=2.6
+Requires-Dist: python-dotenv<2,>=1.0
+
+# Discord 朋友卡牌 Bot
+
+可以在 Discord 文字頻道和朋友玩：
+
+- **大老二**：3～4 人，私人選牌、公開出牌與 Pass。
+- **抽鬼牌**：2～8 人，自動消對，只顯示其他玩家的牌數與可抽位置。
+
+每個文字頻道可以開一桌。手牌會用 Discord 的「僅你可見」互動訊息顯示，不會公開給其他玩家。
+
+> 目前桌局存在記憶體中；重新啟動 Bot 會清空進行中的牌桌。這個版本只有娛樂用的虛擬卡牌，不含下注或เงินจริง。
+
+## 採用規則
+
+### 大老二
+
+- 牌點由小到大：`3 4 5 6 7 8 9 10 J Q K A 2`。
+- 花色由小到大：`♣ 梅花、♦ 方塊、♥ 紅心、♠ 黑桃`。
+- 持有 **♣3** 的玩家先出，第一手必須包含 ♣3。
+- 可出單張、一對、三條，或五張牌型。
+- 五張牌型由小到大：順子、同花、葫蘆、鐵支、同花順。
+- 順子依上述牌點連續，因此 `J-Q-K-A-2` 有效且最大；`A-2-3-4-5`、`2-3-4-5-6` 無效。
+- 同點數的單張與對子以其中最大花色比較；同花先逐張比點數，再比花色。
+- 所有人 Pass 後，由最後出牌的人重新領出。有人出完手牌後立即獲勝。
+
+各地大老二規則略有不同；以上規則集中在 `src/card_party_bot/games.py`，之後可以依你們的習慣調整。
+
+### 抽鬼牌
+
+- 從 52 張牌移除 ♣Q，剩下未成對的一張 Q 就是鬼牌。
+- 發牌後以及每次抽牌後，Bot 都會自動丟棄相同點數的一對牌。
+- 依座位順序從下一位仍有牌的玩家手中抽一張。
+- 最後拿著鬼牌的玩家輸。
+
+## 1. 建立 Discord Bot
+
+1. 前往 [Discord Developer Portal](https://discord.com/developers/applications)，建立一個 Application。
+2. 在 **Bot** 頁面建立 Bot，複製 Token。Token 等同密碼，請勿貼到聊天、提交到 Git，或分享給朋友。
+3. 在 **Installation** 設定伺服器安裝，加入 `bot` 與 `applications.commands` scopes。
+4. Bot 權限至少選擇：View Channels、Send Messages、Embed Links、Read Message History。
+5. 用安裝連結把 Bot 邀請到你的 Discord 伺服器。
+
+本 Bot 全部使用斜線指令和按鈕，不需要開啟 Message Content Intent。
+
+## 2. 安裝與啟動
+
+### 最簡單：Windows 雙擊啟動
+
+直接雙擊專案內的 `start-bot.cmd`。第一次執行會自動建立環境並安裝套件，接著要求你貼上 Bot Token；輸入時不會顯示字元是正常的。保持黑色視窗開啟，Bot 就會保持在線。關閉視窗則 Bot 離線。
+
+Token 只會寫入本機 `.env`，請勿把該檔案或 Token 傳給任何人。
+
+### 手動安裝
+
+需要 Python 3.11 或以上版本。在這個資料夾執行：
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -e .
+Copy-Item .env.example .env
+```
+
+打開 `.env`，填入：
+
+```dotenv
+DISCORD_TOKEN=你的_Bot_Token
+```
+
+開發時可選填 `TEST_GUILD_ID`。先在 Discord 開啟開發者模式，再對測試伺服器按右鍵複製 ID；測試伺服器指令通常會立即更新。未填時使用全域指令，Discord 端可能需要一些時間才顯示更新。
+
+啟動：
+
+```powershell
+python -m card_party_bot
+```
+
+看到 `Logged in as ...` 後即可回 Discord 使用。
+
+Bot 啟動後會先註冊全域 `/card` 指令，並立即同步到已加入的伺服器。因此第一次啟動後，通常重新打開 Discord 的指令選單就會看到 `/card poker ...`。只有邀請 Bot 或給身分組並不會自行註冊指令；執行中的 Bot 程式才會完成這一步。
+
+## 3. 遊玩方式
+
+- `/card poker create game:大老二` 或 `/card poker create game:抽鬼牌`：在目前頻道建桌，建立者自動成為房主。
+- 朋友按 **加入**，房主按 **開始**。
+- **看手牌**：只有按下按鈕的人看得到。
+- 大老二輪到你時按 **出牌** 選 1～5 張，或按 **Pass**。
+- 抽鬼牌輪到你時按 **抽一張**，選擇其中一個隱藏位置。
+- `/card poker table`：私下查看桌面狀態。
+- `/card poker close`：房主關桌。
+
+同一頻道只能有一桌；要同時玩多桌，請使用不同文字頻道。
+
+## 測試
+
+```powershell
+$env:PYTHONPATH = "src"
+python -m unittest discover -s tests -v
+```
