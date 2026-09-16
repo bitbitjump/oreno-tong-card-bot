@@ -15,6 +15,7 @@ from .cards import Card
 from .games import (
     BigTwoGame,
     CardGame,
+    CheatGame,
     NinetyNineGame,
     OldMaidGame,
     Phase,
@@ -85,6 +86,20 @@ def serialize_game(game: CardGame) -> tuple[str, dict[str, Any]]:
             "loser_id": game.loser_id,
             "discarded_pairs": game.discarded_pairs,
         }
+    if isinstance(game, CheatGame):
+        return "cheat_same" if game.mode == "same" else "cheat_sequence", {
+            **common,
+            "mode": game.mode,
+            "pile": _cards(game.pile),
+            "last_play_cards": _cards(game.last_play_cards),
+            "claim_rank": game.claim_rank,
+            "last_claimant_id": game.last_claimant_id,
+            "awaiting_challenge": game.awaiting_challenge,
+            "passed_ids": list(game.passed_ids),
+            "pending_winner_id": game.pending_winner_id,
+            "winner_id": game.winner_id,
+            "turn_token": game.turn_token,
+        }
     if isinstance(game, NinetyNineGame):
         return "ninety_nine_party" if game.party_mode else "ninety_nine", {
             **common,
@@ -110,6 +125,11 @@ def deserialize_game(game_type: str, state: dict[str, Any]) -> CardGame:
         )
     elif game_type == "old_maid":
         game = OldMaidGame(int(state["host_id"]))
+    elif game_type in {"cheat_same", "cheat_sequence"}:
+        game = CheatGame(
+            int(state["host_id"]),
+            mode=str(state.get("mode", "same" if game_type == "cheat_same" else "sequence")),
+        )
     elif game_type in {"ninety_nine", "ninety_nine_party"}:
         game = NinetyNineGame(
             int(state["host_id"]),
@@ -142,6 +162,16 @@ def deserialize_game(game_type: str, state: dict[str, Any]) -> CardGame:
         game.turn_token = int(state["turn_token"])
         game.loser_id = state["loser_id"]
         game.discarded_pairs = int(state["discarded_pairs"])
+    elif isinstance(game, CheatGame):
+        game.pile = _parse_cards(state["pile"])
+        game.last_play_cards = _parse_cards(state["last_play_cards"])
+        game.claim_rank = state["claim_rank"]
+        game.last_claimant_id = state["last_claimant_id"]
+        game.awaiting_challenge = bool(state["awaiting_challenge"])
+        game.passed_ids = {int(item) for item in state["passed_ids"]}
+        game.pending_winner_id = state["pending_winner_id"]
+        game.winner_id = state["winner_id"]
+        game.turn_token = int(state["turn_token"])
     else:
         assert isinstance(game, NinetyNineGame)
         game.direction = int(state["direction"])

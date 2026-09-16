@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from card_party_bot.games import BigTwoGame, NinetyNineGame, OldMaidGame, Phase
+from card_party_bot.games import BigTwoGame, CheatGame, NinetyNineGame, OldMaidGame, Phase
 from card_party_bot.session_store import (
     SessionStore,
     deserialize_game,
@@ -20,8 +20,10 @@ class SessionSerializationTest(unittest.TestCase):
             BigTwoGame(1, include_jokers=True, rng=random.Random(1)),
             OldMaidGame(1, rng=random.Random(2)),
             NinetyNineGame(1, party_mode=True, rng=random.Random(3)),
+            CheatGame(1, mode="same", rng=random.Random(4)),
+            CheatGame(1, mode="sequence", rng=random.Random(5)),
         ]
-        counts = (3, 3, 2)
+        counts = (3, 3, 2, 3, 3)
         for game, count in zip(games, counts, strict=True):
             for user_id in range(1, count + 1):
                 game.join(user_id, f"P{user_id}")

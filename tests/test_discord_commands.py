@@ -66,7 +66,8 @@ class DiscordCommandStructureTest(unittest.TestCase):
                 [group.name for group in cog.card.commands],
                 [
                     "poker", "poker_big_two", "poker_old_maid", "poker_99",
-                    "poker_99_party", "tarot", "tarot_rws_daily", "tarot_rws_single",
+                    "poker_99_party", "poker_cheat_same", "poker_cheat_sequence",
+                    "tarot", "tarot_rws_daily", "tarot_rws_single",
                     "tarot_rws_three", "tarot_rws_relationship",
                     "tarot_rws_celtic", "tarot_rws_custom", "story", "oracle",
                     "settings",
@@ -102,6 +103,8 @@ class DiscordCommandStructureTest(unittest.TestCase):
             self.assertEqual(
                 [command.name for command in cog.poker_99_party.commands], ["create"]
             )
+            self.assertEqual([command.name for command in cog.poker_cheat_same.commands], ["create"])
+            self.assertEqual([command.name for command in cog.poker_cheat_sequence.commands], ["create"])
             self.assertEqual(
                 [command.name for command in cog.tarot_rws_celtic.commands], ["create"]
             )

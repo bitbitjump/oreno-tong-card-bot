@@ -13,7 +13,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from .cards import cards_text
+from .cards import RANK_TEXT, cards_text
 from .content_cards import (
     ORACLE_CATEGORY_NAMES,
     STORY_CATEGORY_NAMES,
@@ -23,7 +23,16 @@ from .content_cards import (
     draw_story_cards,
 )
 from .content_store import CardContentStore, OracleRecord
-from .games import BigTwoGame, CardGame, GameError, NinetyNineGame, OldMaidGame, Phase
+from .games import (
+    CHEAT_SEQUENCE,
+    BigTwoGame,
+    CardGame,
+    CheatGame,
+    GameError,
+    NinetyNineGame,
+    OldMaidGame,
+    Phase,
+)
 from .guild_modules import MODULE_BY_KEY
 from .interaction_server import InteractionServer
 from .session_store import SessionStore, deserialize_game, deserialize_tarot
@@ -277,6 +286,86 @@ class OldMaidDrawView(discord.ui.View):
         )
 
 
+class CheatCardSelect(discord.ui.Select):
+    def __init__(
+        self, owner: "CheatPlayView", group: int, options: list[discord.SelectOption]
+    ) -> None:
+        self.owner = owner
+        self.group = group
+        super().__init__(
+            placeholder="選擇要蓋下的牌（最多 4 張）",
+            min_values=0,
+            max_values=min(4, len(options)),
+            options=options,
+            row=group,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner.user_id:
+            await interaction.response.send_message("這不是你的手牌選單。", ephemeral=True)
+            return
+        self.owner.selected[self.group] = set(self.values)
+        await interaction.response.defer()
+
+
+class CheatRankSelect(discord.ui.Select):
+    def __init__(self, owner: "CheatPlayView") -> None:
+        self.owner = owner
+        super().__init__(
+            placeholder="選擇這回合要宣告的點數",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label=RANK_TEXT[rank], value=str(rank))
+                for rank in CHEAT_SEQUENCE
+            ],
+            row=2,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner.user_id:
+            await interaction.response.send_message("這不是你的宣告選單。", ephemeral=True)
+            return
+        self.owner.claim_rank = int(self.values[0])
+        await interaction.response.defer()
+
+
+class CheatSubmitButton(discord.ui.Button):
+    def __init__(self, owner: "CheatPlayView", row: int) -> None:
+        self.owner = owner
+        super().__init__(label="確認蓋牌", style=discord.ButtonStyle.success, row=row)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner.user_id:
+            await interaction.response.send_message("這不是你的手牌選單。", ephemeral=True)
+            return
+        selected = [code for group in sorted(self.owner.selected) for code in self.owner.selected[group]]
+        await self.owner.cog.submit_cheat_play(
+            interaction, self.owner.channel_id, selected, self.owner.claim_rank
+        )
+
+
+class CheatPlayView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=90)
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.selected: dict[int, set[str]] = {}
+        self.claim_rank: int | None = None
+        game = cast(CheatGame, cog.tables[channel_id].game)
+        hand = game.hand(user_id)
+        chunks = [hand[index:index + 25] for index in range(0, len(hand), 25)]
+        for group, chunk in enumerate(chunks):
+            options = [discord.SelectOption(label=card.label, value=card.code) for card in chunk]
+            self.add_item(CheatCardSelect(self, group, options))
+            self.selected[group] = set()
+        needs_rank = game.mode == "same" and game.claim_rank is None
+        if needs_rank:
+            self.add_item(CheatRankSelect(self))
+        self.add_item(CheatSubmitButton(self, 3 if needs_rank else 2))
+
+
 class TableView(discord.ui.View):
     def __init__(self, cog: "CardsCog", channel_id: int) -> None:
         super().__init__(timeout=None)
@@ -314,6 +403,14 @@ class TableView(discord.ui.View):
                 self._button("Pass", discord.ButtonStyle.danger, "pass", self._pass)
             elif isinstance(game, NinetyNineGame):
                 self._button("出牌", discord.ButtonStyle.success, "play", self._play)
+            elif isinstance(game, CheatGame):
+                if game.awaiting_challenge:
+                    self._button("抓吹牛", discord.ButtonStyle.danger, "challenge", self._challenge)
+                    self._button("不抓，繼續", discord.ButtonStyle.primary, "continue", self._continue)
+                else:
+                    self._button("蓋牌", discord.ButtonStyle.success, "play", self._play)
+                    if game.mode == "same" and game.claim_rank is not None:
+                        self._button("Pass", discord.ButtonStyle.secondary, "pass", self._pass)
             else:
                 self._button("抽一張", discord.ButtonStyle.primary, "draw", self._draw)
         else:
@@ -366,11 +463,23 @@ class TableView(discord.ui.View):
         session = self.cog.tables.get(self.channel_id)
         if session is not None and isinstance(session.game, NinetyNineGame):
             await self.cog.show_ninety_nine_picker(interaction, self.channel_id)
+        elif session is not None and isinstance(session.game, CheatGame):
+            await self.cog.show_cheat_picker(interaction, self.channel_id)
         else:
             await self.cog.show_big_two_picker(interaction, self.channel_id)
 
     async def _pass(self, interaction: discord.Interaction) -> None:
-        await self.cog.pass_big_two(interaction, self.channel_id)
+        session = self.cog.tables.get(self.channel_id)
+        if session is not None and isinstance(session.game, CheatGame):
+            await self.cog.pass_cheat(interaction, self.channel_id)
+        else:
+            await self.cog.pass_big_two(interaction, self.channel_id)
+
+    async def _challenge(self, interaction: discord.Interaction) -> None:
+        await self.cog.challenge_cheat(interaction, self.channel_id)
+
+    async def _continue(self, interaction: discord.Interaction) -> None:
+        await self.cog.continue_cheat(interaction, self.channel_id)
 
     async def _draw(self, interaction: discord.Interaction) -> None:
         await self.cog.show_old_maid_picker(interaction, self.channel_id)
@@ -446,6 +555,12 @@ class CardsCog(commands.Cog):
     poker_99_party = app_commands.Group(
         name="poker_99_party", description="99 Party 模式", parent=card
     )
+    poker_cheat_same = app_commands.Group(
+        name="poker_cheat_same", description="吹牛：同點數回合制", parent=card
+    )
+    poker_cheat_sequence = app_commands.Group(
+        name="poker_cheat_sequence", description="吹牛：A到K順序制", parent=card
+    )
     tarot = app_commands.Group(name="tarot", description="塔羅快速建立", parent=card)
     tarot_rws_daily = app_commands.Group(
         name="tarot_rws_daily", description="RWS 每日一張", parent=card
@@ -471,6 +586,7 @@ class CardsCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.tables: dict[int, TableSession] = {}
+        self.closed_thread_hosts: dict[int, int] = {}
         self.tarot_sessions: dict[int, TarotTableSession] = {}
         self._content_store: CardContentStore | None = None
         shared_store = getattr(bot, "session_store", None)
@@ -496,6 +612,8 @@ class CardsCog(commands.Cog):
             return "old_maid"
         if qualified_name.startswith(("card poker_99", "card poker_99_party")):
             return "ninety_nine"
+        if qualified_name.startswith(("card poker_cheat_same", "card poker_cheat_sequence")):
+            return "cheat"
         if qualified_name.startswith("card tarot"):
             return "tarot"
         if qualified_name.startswith("card story"):
@@ -509,6 +627,8 @@ class CardsCog(commands.Cog):
                 "old_maid": "old_maid",
                 "ninety_nine": "ninety_nine",
                 "ninety_nine_party": "ninety_nine",
+                "cheat_same": "cheat",
+                "cheat_sequence": "cheat",
             }.get(selected or "")
         return None
 
@@ -687,6 +807,26 @@ class CardsCog(commands.Cog):
                 party_mode=True,
             ),
             location.value,
+        )
+
+    @poker_cheat_same.command(name="create", description="建立同點數回合制吹牛牌桌")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def direct_cheat_same_create(
+        self, interaction: discord.Interaction, location: app_commands.Choice[str]
+    ) -> None:
+        await self._create_direct_table(
+            interaction, CheatGame(interaction.user.id, mode="same"), location.value
+        )
+
+    @poker_cheat_sequence.command(name="create", description="建立 A→K 順序制吹牛牌桌")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def direct_cheat_sequence_create(
+        self, interaction: discord.Interaction, location: app_commands.Choice[str]
+    ) -> None:
+        await self._create_direct_table(
+            interaction, CheatGame(interaction.user.id, mode="sequence"), location.value
         )
 
     @tarot.command(name="create", description="用選單建立塔羅牌局")
@@ -1165,6 +1305,8 @@ class CardsCog(commands.Cog):
             app_commands.Choice(name="抽鬼牌", value="old_maid"),
             app_commands.Choice(name="99", value="ninety_nine"),
             app_commands.Choice(name="99 Party", value="ninety_nine_party"),
+            app_commands.Choice(name="吹牛｜同點數", value="cheat_same"),
+            app_commands.Choice(name="吹牛｜A→K", value="cheat_sequence"),
         ]
     )
     @app_commands.guild_only()
@@ -1206,6 +1348,8 @@ class CardsCog(commands.Cog):
             app_commands.Choice(name="抽鬼牌", value="old_maid"),
             app_commands.Choice(name="99", value="ninety_nine"),
             app_commands.Choice(name="99 Party", value="ninety_nine_party"),
+            app_commands.Choice(name="吹牛｜同點數", value="cheat_same"),
+            app_commands.Choice(name="吹牛｜A→K", value="cheat_sequence"),
         ]
     )
     @app_commands.guild_only()
@@ -1340,10 +1484,10 @@ class CardsCog(commands.Cog):
     async def flip_command(self, interaction: discord.Interaction) -> None:
         await self.end_table(interaction, interaction.channel_id, delete_thread=False, flipped=True)
 
-    @poker.command(name="forget", description="遺忘它吧：中斷遊戲並刪除目前的遊戲討論串")
+    @poker.command(name="forget", description="遺忘它吧：確認沒有進行中的牌局後刪除討論串")
     @app_commands.guild_only()
     async def forget_command(self, interaction: discord.Interaction) -> None:
-        await self.end_table(interaction, interaction.channel_id, delete_thread=True, flipped=True)
+        await self.forget_thread(interaction, interaction.channel_id)
 
     @poker.command(name="close", description="由房主關閉目前牌桌")
     @app_commands.guild_only()
@@ -1458,6 +1602,65 @@ class CardsCog(commands.Cog):
     async def close_table(self, interaction: discord.Interaction, channel_id: int | None) -> None:
         await self.end_table(interaction, channel_id, delete_thread=False, flipped=False)
 
+    async def forget_thread(
+        self, interaction: discord.Interaction, channel_id: int | None
+    ) -> None:
+        channel = interaction.channel
+        if channel_id is None or not isinstance(channel, discord.Thread):
+            await self._error(interaction, "「遺忘它吧」只能在機器人自動建立的遊戲討論串內使用。")
+            return
+        session = self._session(channel_id)
+        if session is not None and (
+            session.game.phase is not Phase.FINISHED or session.confirming
+        ):
+            await self._error(
+                interaction,
+                "這個討論串還有牌局。請先讓牌局結束，或使用「掀翻牌桌」中斷，再使用「遺忘它吧」。",
+            )
+            return
+        expected_host = (
+            session.game.host_id
+            if session is not None
+            else self.closed_thread_hosts.get(channel_id)
+        )
+        member = interaction.user
+        can_manage = isinstance(member, discord.Member) and member.guild_permissions.manage_threads
+        if expected_host is not None:
+            if interaction.user.id != expected_host and not can_manage:
+                await self._error(interaction, "只有原房主或能管理討論串的人可以刪除。")
+                return
+        elif not can_manage:
+            await self._error(
+                interaction,
+                "找不到這個已結束牌局的房主資料；請讓具有「管理討論串」權限的人刪除。",
+            )
+            return
+        bot_user = self.bot.user
+        if session is None and bot_user is not None and channel.owner_id != bot_user.id:
+            await self._error(interaction, "這不是我自動建立的遊戲討論串，不會刪除。")
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        if session is not None:
+            await self._unpin_order(session)
+        try:
+            await channel.delete(reason="牌局結束後使用「遺忘它吧」")
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "我無法刪除這個討論串。請在機器人的身分組權限開啟「管理討論串」。",
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException as error:
+            await interaction.followup.send(
+                f"刪除討論串失敗（Discord 錯誤 {error.status}），請稍後再試。",
+                ephemeral=True,
+            )
+            return
+        self.tables.pop(channel_id, None)
+        self.closed_thread_hosts.pop(channel_id, None)
+        self.session_store.delete(channel_id)
+
     async def end_table(
         self,
         interaction: discord.Interaction,
@@ -1504,6 +1707,8 @@ class CardsCog(commands.Cog):
             self.session_store.delete(channel_id)
             return
 
+        if session.thread_id == channel_id:
+            self.closed_thread_hosts[channel_id] = session.game.host_id
         self.tables.pop(channel_id, None)
         self.session_store.delete(channel_id)
         await self._unpin_order(session)
@@ -1621,26 +1826,127 @@ class CardsCog(commands.Cog):
         except GameError as error:
             await self._error(interaction, str(error))
 
+    async def show_cheat_picker(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, CheatGame):
+            await self._error(interaction, "這不是吹牛牌桌。")
+            return
+        game = session.game
+        try:
+            game._require_turn(interaction.user.id)
+            hand = game.hand(interaction.user.id)
+        except GameError as error:
+            await self._error(interaction, str(error))
+            return
+        claim = (
+            "請同時選擇要宣告的點數。"
+            if game.mode == "same" and game.claim_rank is None
+            else f"這次必須宣告 **{game.claim_text}**。"
+        )
+        await interaction.response.send_message(
+            f"你的手牌：\n{cards_text(hand)}\n\n{claim}\n可以選真牌，也可以吹牛。",
+            view=CheatPlayView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def submit_cheat_play(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        values: list[str],
+        claim_rank: int | None,
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, CheatGame):
+            await self._error(interaction, "牌桌已經不存在。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.play(interaction.user.id, values, claim_rank)
+                await interaction.response.edit_message(content=message, view=None)
+                await self._refresh(session, channel_id)
+                if interaction.channel is not None:
+                    await interaction.channel.send(
+                        message,
+                        view=TableView(self, channel_id),
+                    )
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def pass_cheat(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, CheatGame):
+            await self._error(interaction, "這不是吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.pass_turn(interaction.user.id)
+                await self._ack_and_refresh(interaction, session, message)
+                await self._announce_turn(session, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def challenge_cheat(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, CheatGame):
+            await self._error(interaction, "這不是吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                message, _, _ = session.game.challenge(interaction.user.id)
+                await interaction.response.send_message(message)
+                await self._after_action(session, channel_id, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def continue_cheat(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, CheatGame):
+            await self._error(interaction, "這不是吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.continue_without_challenge(interaction.user.id)
+                await self._ack_and_refresh(interaction, session, message)
+                if session.game.phase is Phase.FINISHED:
+                    await self._finish_game(session, interaction.channel)
+                else:
+                    await self._announce_turn(session, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
     async def show_old_maid_picker(self, interaction: discord.Interaction, channel_id: int) -> None:
         session = self._session(channel_id)
         if session is None or not isinstance(session.game, OldMaidGame):
             await self._error(interaction, "這不是抽鬼牌牌桌。")
             return
         game = session.game
-        if game.phase is not Phase.PLAYING or interaction.user.id != game.current_player_id:
-            current = game.player_name(game.current_player_id) if game.phase is Phase.PLAYING else "無"
-            await self._error(interaction, f"還沒輪到你，現在是 {current}。")
+        try:
+            async with session.lock:
+                if game.finish_if_complete():
+                    self._persist_table(channel_id)
+                    completed = True
+                else:
+                    completed = False
+                    target_id, count, turn_token = game.prepare_draw(interaction.user.id)
+                    self._persist_table(channel_id)
+        except GameError as error:
+            await self._error(interaction, str(error))
             return
-        target_id = game.target_player_id
+        if completed:
+            await interaction.response.send_message("牌局已經結束。", ephemeral=True)
+            await self._refresh(session, channel_id)
+            await self._finish_game(session, interaction.channel)
+            return
         await interaction.response.send_message(
-            f"從 {game.player_name(target_id)} 的 {len(game.hands[target_id])} 張牌中選一張：",
+            f"從 {game.player_name(target_id)} 的 {count} 張牌中選一張：",
             view=OldMaidDrawView(
                 self,
                 channel_id,
                 interaction.user.id,
                 target_id,
-                len(game.hands[target_id]),
-                game.turn_token,
+                count,
+                turn_token,
             ),
             ephemeral=True,
         )
@@ -2097,6 +2403,8 @@ class CardsCog(commands.Cog):
                     value="小王、大王已加入" if game.include_jokers else "不使用鬼牌",
                     inline=False,
                 )
+            elif isinstance(game, CheatGame):
+                embed.add_field(name="模式", value=game.mode_name, inline=False)
             elif isinstance(game, NinetyNineGame):
                 embed.add_field(
                     name="本局設定",
@@ -2135,6 +2443,24 @@ class CardsCog(commands.Cog):
                     )
             elif game.winner_id is not None:
                 embed.description = f"**{game.player_name(game.winner_id)}** 是 99 最終贏家！"
+        elif isinstance(game, CheatGame):
+            if game.phase is Phase.PLAYING:
+                if game.awaiting_challenge and game.last_claimant_id is not None:
+                    embed.description = (
+                        f"**{game.player_name(game.last_claimant_id)}** 宣告了 "
+                        f"{len(game.last_play_cards)} 張 {game.claim_text}\n"
+                        f"由 **{game.player_name(game.current_player_id)}** 決定抓不抓；"
+                        "其他玩家也可以抓吹牛。"
+                    )
+                else:
+                    embed.description = (
+                        f"輪到 **{game.player_name(game.current_player_id)}** 蓋牌\n"
+                        f"本回合宣告：**{game.claim_text}**"
+                    )
+                embed.add_field(name="桌面", value=f"{len(game.pile)} 張蓋牌", inline=False)
+                embed.add_field(name="模式", value=game.mode_name, inline=False)
+            elif game.winner_id is not None:
+                embed.description = f"**{game.player_name(game.winner_id)}** 出完手牌，獲勝！"
         else:
             if game.phase is Phase.PLAYING:
                 embed.description = (
@@ -2201,6 +2527,11 @@ class CardsCog(commands.Cog):
                 include_jokers=jokers,
                 party_mode=game_value == "ninety_nine_party" or mode in {"party", "party_mod"},
             )
+        if game_value in {"cheat_same", "cheat_sequence"}:
+            return CheatGame(
+                interaction.user.id,
+                mode="same" if game_value == "cheat_same" else "sequence",
+            )
         return OldMaidGame(interaction.user.id)
 
     async def _announce_order(
@@ -2219,6 +2550,8 @@ class CardsCog(commands.Cog):
             extra = "持有 ♣3，請先出牌。"
         elif isinstance(session.game, NinetyNineGame):
             extra = "請先出牌。"
+        elif isinstance(session.game, CheatGame):
+            extra = "請先蓋牌。"
         else:
             extra = "請先抽牌。"
         session.order_message = await channel.send(
@@ -2242,6 +2575,8 @@ class CardsCog(commands.Cog):
         action = (
             "請出牌。"
             if isinstance(session.game, (BigTwoGame, NinetyNineGame))
+            else "請蓋牌。"
+            if isinstance(session.game, CheatGame)
             else "請抽牌。"
         )
         await channel.send(
@@ -2258,10 +2593,51 @@ class CardsCog(commands.Cog):
     ) -> None:
         await self._refresh(session, channel_id)
         if session.game.phase is Phase.FINISHED:
-            await self._unpin_order(session)
-            self._persist_table(channel_id)
+            await self._finish_game(session, channel)
         else:
             await self._announce_turn(session, channel)
+
+    async def _finish_game(
+        self, session: TableSession, channel: discord.abc.Messageable | None
+    ) -> None:
+        await self._unpin_order(session)
+        channel_id = session.message.channel.id if session.message is not None else session.thread_id
+        if channel_id is not None:
+            self._persist_table(channel_id)
+        if channel is None:
+            return
+        game = session.game
+        if isinstance(game, OldMaidGame):
+            if game.loser_id is None:
+                text = "**抽鬼牌結束**\n這局平手。"
+            else:
+                winners = [
+                    f"<@{player.user_id}>"
+                    for player in game.players
+                    if player.user_id != game.loser_id
+                ]
+                text = (
+                    "**抽鬼牌結束**\n"
+                    f"勝利：{'、'.join(winners)}\n"
+                    f"落敗：<@{game.loser_id}>（持有鬼牌）"
+                )
+        else:
+            winner_id = getattr(game, "winner_id", None)
+            if winner_id is not None:
+                losers = [
+                    f"<@{player.user_id}>"
+                    for player in game.players
+                    if player.user_id != winner_id
+                ]
+                text = f"**{game.kind} 結束**\n勝利：<@{winner_id}>"
+                if losers:
+                    text += f"\n落敗：{'、'.join(losers)}"
+            else:
+                text = f"**{game.kind} 結束**"
+        await channel.send(
+            text,
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
 
     async def _unpin_order(self, session: TableSession) -> None:
         if session.order_message is None and session.order_message_id is not None:
