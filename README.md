@@ -46,7 +46,7 @@
 1. 前往 [Discord Developer Portal](https://discord.com/developers/applications)，建立一個 Application。
 2. 在 **Bot** 頁面建立 Bot，複製 Token。Token 等同密碼，請勿貼到聊天、提交到 Git，或分享給朋友。
 3. 在 **Installation** 設定伺服器安裝，加入 `bot` 與 `applications.commands` scopes。
-4. Bot 權限至少選擇：View Channels、Send Messages、Embed Links、Read Message History、Create Public Threads、Send Messages in Threads、Pin Messages、Manage Threads。
+4. Bot 權限至少選擇：View Channels、Send Messages、Embed Links、Read Message History、Create Public Threads、Create Private Threads、Send Messages in Threads、Pin Messages、Manage Threads。
 5. 用安裝連結把 Bot 邀請到你的 Discord 伺服器。
 
 本 Bot 全部使用斜線指令和按鈕，不需要開啟 Message Content Intent。
@@ -171,10 +171,11 @@ Bot 啟動後會先註冊全域 `/card` 指令，並立即同步到已加入的�
 
 ### 塔羅
 
-- 快速入口：`/card tarot create`，從選單選 RWS 規則、牌陣與目前頻道／討論串。
+- 快速入口：`/card tarot create`，從選單選 RWS 規則、牌陣與目前頻道／私人討論串。
 - 直接入口：`/card tarot_rws_daily create`、`tarot_rws_single`、`tarot_rws_three`、`tarot_rws_relationship`、`tarot_rws_celtic`、`tarot_rws_custom`。
 - 建立牌局時會顯示一次本局採用的 RWS 規則體系；開始抽牌後不再重複整段規則說明。
 - 開始前可洗牌、切牌；開始後由建立者逐張按「抽一張」，完成時列出位置、牌名、正逆位及靜態關鍵字。
+- 選擇「私人討論串」時，Bot 會先建立隱藏討論串再把發起者加入；其他未被邀請的一般成員看不到內容。
 - Bot 不會把牌面改寫成對人生的確定判斷，也不會宣稱預測必然發生。
 
 ## 測試

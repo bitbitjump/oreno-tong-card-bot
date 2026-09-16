@@ -56,6 +56,10 @@ LOCATION_CHOICES = [
     app_commands.Choice(name="目前頻道", value="channel"),
     app_commands.Choice(name="自動開討論串", value="thread"),
 ]
+TAROT_LOCATION_CHOICES = [
+    app_commands.Choice(name="目前頻道", value="channel"),
+    app_commands.Choice(name="私人討論串", value="private_thread"),
+]
 CUSTOM_EMOJI_RE = re.compile(r"^<(a?):([A-Za-z0-9_]+):(\d+)>$")
 
 
@@ -840,7 +844,7 @@ class CardsCog(commands.Cog):
             app_commands.Choice(name="凱爾特十字", value="celtic"),
             app_commands.Choice(name="自訂張數", value="custom"),
         ],
-        location=LOCATION_CHOICES,
+        location=TAROT_LOCATION_CHOICES,
     )
     @app_commands.guild_only()
     async def tarot_quick_create(
@@ -872,7 +876,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_daily.command(name="create", description="建立 RWS 每日一張牌局")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_daily_create(
         self,
@@ -888,7 +892,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_single.command(name="create", description="建立 RWS 單張指引牌局")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_single_create(
         self,
@@ -904,7 +908,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_three.command(name="create", description="建立 RWS 三張牌局")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_three_create(
         self,
@@ -920,7 +924,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_relationship.command(name="create", description="建立 RWS 六張關係牌陣")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_relationship_create(
         self,
@@ -936,7 +940,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_celtic.command(name="create", description="建立 RWS 凱爾特十字牌陣")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_celtic_create(
         self,
@@ -952,7 +956,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_custom.command(name="create", description="建立 RWS 自訂張數牌局")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_custom_create(
         self,
@@ -2089,16 +2093,23 @@ class CardsCog(commands.Cog):
             )
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
+        thread: discord.Thread | None = None
         try:
             thread = await channel.create_thread(
                 name=f"塔羅｜{spread.name}｜{display_name(interaction.user)}",
-                type=discord.ChannelType.public_thread,
+                type=discord.ChannelType.private_thread,
                 auto_archive_duration=1440,
-                reason="建立塔羅牌局討論串",
+                reason="建立私人塔羅牌局討論串",
             )
+            await thread.add_user(interaction.user)
         except (discord.Forbidden, discord.HTTPException):
+            if thread is not None:
+                try:
+                    await thread.delete(reason="無法邀請塔羅牌局發起者，清理空討論串")
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
             await interaction.followup.send(
-                "無法建立討論串。請給我建立公開討論串與在討論串傳訊息的權限。",
+                "無法建立或邀請你進入私人討論串。請給我「建立私人討論串」與「在討論串中傳送訊息」權限。",
                 ephemeral=True,
             )
             return

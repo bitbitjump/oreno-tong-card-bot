@@ -130,6 +130,31 @@ class DiscordCommandStructureTest(unittest.TestCase):
         finally:
             asyncio.run(bot.close())
 
+    def test_tarot_thread_choice_is_private_but_poker_thread_is_public(self) -> None:
+        bot = CardPartyBot()
+        try:
+            cog = CardsCog(bot)
+            tarot_location = next(
+                parameter
+                for parameter in cog.tarot_quick_create.parameters
+                if parameter.name == "location"
+            )
+            poker_location = next(
+                parameter
+                for parameter in cog.direct_big_two_create.parameters
+                if parameter.name == "location"
+            )
+            self.assertEqual(
+                [choice.value for choice in tarot_location.choices],
+                ["channel", "private_thread"],
+            )
+            self.assertEqual(
+                [choice.value for choice in poker_location.choices],
+                ["channel", "thread"],
+            )
+        finally:
+            asyncio.run(bot.close())
+
     def test_bot_introduces_itself_when_mentioned(self) -> None:
         bot = CardPartyBot()
         try:
