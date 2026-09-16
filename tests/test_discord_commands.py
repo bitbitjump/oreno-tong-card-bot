@@ -1,0 +1,124 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from card_party_bot.discord_app import CardPartyBot, CardsCog, TableSession, TableView
+from card_party_bot.games import BigTwoGame
+
+
+class DiscordCommandStructureTest(unittest.TestCase):
+    def test_card_root_contains_poker_game_commands(self) -> None:
+        bot = CardPartyBot()
+        try:
+            cog = CardsCog(bot)
+            self.assertEqual(cog.card.name, "card")
+            self.assertEqual(
+                [group.name for group in cog.card.commands],
+                [
+                    "poker", "poker_big_two", "poker_old_maid", "poker_99",
+                    "poker_99_party", "tarot", "tarot_rws_daily", "tarot_rws_single",
+                    "tarot_rws_three", "tarot_rws_relationship",
+                    "tarot_rws_celtic", "tarot_rws_custom", "story", "oracle",
+                ],
+            )
+            self.assertEqual(
+                [command.name for command in cog.poker.commands],
+                [
+                    "create",
+                    "create-thread",
+                    "join",
+                    "leave",
+                    "start",
+                    "confirm",
+                    "hand",
+                    "draw",
+                    "table",
+                    "flip",
+                    "forget",
+                    "close",
+                ],
+            )
+            self.assertEqual(
+                [command.name for command in cog.story.commands],
+                ["three", "full", "character", "hook", "custom", "add", "list", "delete", "export", "import"],
+            )
+            self.assertEqual(
+                [command.name for command in cog.oracle.commands],
+                ["one", "three", "custom", "add", "list", "delete", "export", "import"],
+            )
+            self.assertEqual([command.name for command in cog.tarot.commands], ["create"])
+            self.assertEqual([command.name for command in cog.poker_99.commands], ["create"])
+            self.assertEqual(
+                [command.name for command in cog.poker_99_party.commands], ["create"]
+            )
+            self.assertEqual(
+                [command.name for command in cog.tarot_rws_celtic.commands], ["create"]
+            )
+        finally:
+            asyncio.run(bot.close())
+
+    def test_big_two_lobby_uses_buttons_for_joker_choice(self) -> None:
+        bot = CardPartyBot()
+        try:
+            cog = CardsCog(bot)
+            game = BigTwoGame(1)
+            game.join(1, "房主")
+            cog.tables[99] = TableSession(game)
+
+            items = TableView(cog, 99).children
+            labels = [item.label for item in items]
+
+            self.assertIn("使用鬼牌", labels)
+            self.assertIn("不使用鬼牌（已選）", labels)
+            self.assertEqual(len(labels), 5)
+            joker_rows = {item.row for item in items if "鬼牌" in item.label}
+            self.assertEqual(joker_rows, {1})
+        finally:
+            asyncio.run(bot.close())
+
+    def test_bot_introduces_itself_when_mentioned(self) -> None:
+        bot = CardPartyBot()
+        try:
+            self.assertNotIn("🃏", bot.INTRODUCTION)
+            bot_user = SimpleNamespace(id=123)
+            bot._connection.user = bot_user
+            bot.process_commands = AsyncMock()
+            message = SimpleNamespace(
+                author=SimpleNamespace(bot=False),
+                mentions=[bot_user],
+                reply=AsyncMock(),
+            )
+
+            asyncio.run(bot.on_message(message))
+
+            message.reply.assert_awaited_once_with(
+                bot.INTRODUCTION,
+                mention_author=False,
+            )
+            bot.process_commands.assert_awaited_once_with(message)
+        finally:
+            asyncio.run(bot.close())
+
+    def test_bot_does_not_reply_to_another_bot(self) -> None:
+        bot = CardPartyBot()
+        try:
+            bot_user = SimpleNamespace(id=123)
+            bot._connection.user = bot_user
+            bot.process_commands = AsyncMock()
+            message = SimpleNamespace(
+                author=SimpleNamespace(bot=True),
+                mentions=[bot_user],
+                reply=AsyncMock(),
+            )
+
+            asyncio.run(bot.on_message(message))
+
+            message.reply.assert_not_awaited()
+            bot.process_commands.assert_awaited_once_with(message)
+        finally:
+            asyncio.run(bot.close())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,166 @@
+# Discord 朋友卡牌 Bot
+
+可以在 Discord 文字頻道和朋友玩：
+
+- **大老二**：3～4 人，私人選牌、公開出牌與 Pass。
+- **抽鬼牌**：2～8 人，自動消對，只顯示其他玩家的牌數與可抽位置。
+- **99**：一般或 Party 模式，可自訂起手牌、中央起始點數及是否加入鬼牌。
+- **塔羅**：完整 78 張 RWS 牌義、正逆位、Major-only 與六種牌陣。
+- **故事卡**：四種內建靈感組合、自訂抽法與伺服器專屬牌庫。
+- **Emoji 神諭**：抽 1～10 張靜態牌義卡，也能加入伺服器自己的 Emoji。
+
+每個文字頻道可以開一桌。手牌會用 Discord 的「僅你可見」互動訊息顯示，不會公開給其他玩家。
+
+> 目前桌局存在記憶體中；重新啟動 Bot 會清空進行中的牌桌。這個版本只有娛樂用的虛擬卡牌，不含下注或เงินจริง。
+
+## 採用規則
+
+### 大老二
+
+- 牌點由小到大：`3 4 5 6 7 8 9 10 J Q K A 2`。
+- 花色由小到大：`♣ 梅花、♦ 方塊、♥ 紅心、♠ 黑桃`。
+- 持有 **♣3** 的玩家先出，第一手必須包含 ♣3。
+- 每局先隨機排列玩家，再把持有 ♣3 的玩家移到第一位，之後照座位順序輪流出牌。
+- 無法平均分配的餘牌，第一張給原始發牌後持有 ♣3 的玩家；其餘依原始手牌的最小牌由小到大分配，且每人至多先補一張。
+- 可在開局前用牌桌按鈕選擇是否使用鬼牌。小王、大王大於 2，可作最高單張；兩張鬼牌可一起當一對，但不作百搭牌。
+- 可出單張、一對、三條，或五張牌型。
+- 五張牌型由小到大：順子、同花、葫蘆、鐵支、同花順。
+- 順子依上述牌點連續，因此 `J-Q-K-A-2` 有效且最大；`A-2-3-4-5`、`2-3-4-5-6` 無效。
+- 同點數的單張與對子以其中最大花色比較；同花先逐張比點數，再比花色。
+- 所有人 Pass 後，由最後出牌的人重新領出。有人出完手牌後立即獲勝。
+
+各地大老二規則略有不同；以上規則集中在 `src/card_party_bot/games.py`，之後可以依你們的習慣調整。
+
+### 抽鬼牌
+
+- 使用完整 52 張牌並額外加入一張真正的「鬼牌」，共 53 張；最後持有鬼牌的玩家落敗。
+- 發牌後以及每次抽牌後，Bot 都會自動丟棄相同點數的一對牌。
+- 依座位順序從下一位仍有牌的玩家手中抽一張。
+- 最後拿著鬼牌的玩家輸。
+
+## 1. 建立 Discord Bot
+
+1. 前往 [Discord Developer Portal](https://discord.com/developers/applications)，建立一個 Application。
+2. 在 **Bot** 頁面建立 Bot，複製 Token。Token 等同密碼，請勿貼到聊天、提交到 Git，或分享給朋友。
+3. 在 **Installation** 設定伺服器安裝，加入 `bot` 與 `applications.commands` scopes。
+4. Bot 權限至少選擇：View Channels、Send Messages、Embed Links、Read Message History、Create Public Threads、Send Messages in Threads、Pin Messages、Manage Threads。
+5. 用安裝連結把 Bot 邀請到你的 Discord 伺服器。
+
+本 Bot 全部使用斜線指令和按鈕，不需要開啟 Message Content Intent。
+
+## 2. 安裝與啟動
+
+### 最簡單：Windows 雙擊啟動
+
+直接雙擊專案內的 `start-bot.cmd`。第一次執行會自動建立環境並安裝套件，接著要求你貼上 Bot Token；輸入時不會顯示字元是正常的。保持黑色視窗開啟，Bot 就會保持在線。關閉視窗則 Bot 離線。
+
+Token 只會寫入本機 `.env`，請勿把該檔案或 Token 傳給任何人。
+
+### 手動安裝
+
+需要 Python 3.11 或以上版本。在這個資料夾執行：
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -e .
+Copy-Item .env.example .env
+```
+
+打開 `.env`，填入：
+
+```dotenv
+DISCORD_TOKEN=你的_Bot_Token
+```
+
+指令採全域註冊，讓任何邀請 Bot 的伺服器都能使用同一份 `/card` 指令。Bot 啟動時也會清除舊版曾建立的伺服器專用副本，避免 Discord 顯示兩組重複指令。
+
+啟動：
+
+```powershell
+python -m card_party_bot
+```
+
+看到 `Logged in as ...` 後即可回 Discord 使用。
+
+Bot 啟動後會先註冊全域 `/card` 指令，並立即同步到已加入的伺服器。因此第一次啟動後，通常重新打開 Discord 的指令選單就會看到 `/card poker ...`。只有邀請 Bot 或給身分組並不會自行註冊指令；執行中的 Bot 程式才會完成這一步。
+
+在文字頻道直接 `@Oreno Tong`，Bot 也會回覆簡短的自我介紹，方便確認它目前在線。
+
+## 3. 遊玩方式
+
+### 兩種建立牌局方式
+
+- 新手可以使用 `/card poker create` 或 `/card poker create-thread`，直接從 `game` 下拉選單挑大老二、抽鬼牌、99 或 99 Party。
+- 也可直接使用 `/card poker_big_two create`、`/card poker_old_maid create`、`/card poker_99 create`、`/card poker_99_party create`。
+- 直接入口的第二段以底線組合完整遊戲／模式，第三段 `create` 是動作；兩種入口建立的是同一套牌局。
+
+- `/card poker create game:大老二`：在目前頻道建桌。
+- `/card poker create-thread game:大老二`：自動建立一個獨立遊戲討論串並建桌。
+- 大老二牌桌建立後，由房主按 **使用鬼牌** 或 **不使用鬼牌**；開始玩家確認後會鎖定設定。
+- 朋友按 **加入**，房主按 **開始確認**；所有玩家按 **確認參加** 後才會自動發牌。
+- 開始確認後會鎖定玩家名單，舊的加入／離開按鈕不能再改動名單或取消確認。
+- 開局時 Bot 會公布並釘選隨機玩家順序；大老二由 ♣3 持有者排第一。每回合會 @ 下一位玩家。
+- **看手牌**：只有按下按鈕的人看得到。
+- 大老二輪到你時按 **出牌** 選 1～5 張，或按 **Pass**。
+- 抽鬼牌輪到你時按 **抽一張**，或使用 `/card poker draw`，再選擇其中一個隱藏位置。若成功配成一對，頻道只會公開「已丟棄一對牌」，不公開點數或花色。
+- 開局順序公告及每次輪到新玩家的訊息都會附上該遊戲的操作按鈕，不必回頭尋找最初的牌桌訊息。
+- `/card poker table`：私下查看桌面狀態。
+- `/card poker flip`（掀翻牌桌）：任何已加入的玩家都能立刻中斷遊戲，但保留所在頻道或討論串。
+- `/card poker forget`（遺忘它吧）：房主立刻中斷遊戲並刪除由 Bot 自動建立的遊戲討論串。
+- `/card poker close`：房主關桌。
+
+### 99
+
+- 每人預設 5 張、中央預設從 50 開始；直接入口可調整。
+- 黑桃 A 與已加入牌組的兩張鬼牌歸零；其他 A 在一般模式為 `+1`。
+- 2、3、6、7、8、9 加牌面；4 反轉；5 指定下一位；10 為 ±10；J 為 Pass；Q 為 ±20；K 設為 99。
+- 每次出牌後立即補一張；沒有任何合法牌可出者依序淘汰，直到剩一位贏家。
+- Party 模式完整保留一般規則，僅追加：非黑桃 A 改成全員手牌逆時針輪轉，7 改成指定另一位玩家交換整手牌。
+
+牌局正常結束、被掀翻或關桌時，Bot 會自動取消釘選該局的玩家順序訊息。
+
+同一頻道只能有一桌；要同時玩多桌，請使用不同文字頻道。
+
+### 故事卡
+
+- `/card story three`：角色、地點、事件。
+- `/card story full`：角色、地點、物件、事件、衝突、氣氛。
+- `/card story character`：角色、目標、秘密。
+- `/card story hook`：事件、衝突、秘密。
+- `/card story custom`：自訂八個類別各抽幾張。
+- 每個抽牌指令可選內建、自訂或混合牌庫；在一般文字頻道使用時會自動建立故事討論串。
+- 具備「管理伺服器」權限者可用 `add`、`delete`、`import` 管理自訂卡；`list`、`export` 可查看及匯出。
+
+### Emoji 神諭
+
+- `/card oracle one`：單張訊息。
+- `/card oracle three`：現在、需要注意、建議。
+- `/card oracle custom`：自訂抽 1～10 張。
+- 自訂牌庫只接受目前伺服器自己的 Discord 自訂 Emoji，不能把別服 Emoji 加進來；被刪除的 Emoji 抽牌時會自動略過。
+- 具備「管理伺服器」權限者可用 `add`、`delete`、`import` 管理自訂卡；`list`、`export` 可查看及匯出。
+
+故事卡、神諭自訂牌庫、撲克牌局與塔羅進度都會保存於
+`data/card_bot.sqlite3`，重新啟動後會還原並重新接管原訊息按鈕。可使用
+`CARD_BOT_DB_PATH` 指定雲端持久磁碟的路徑。
+
+若要讓 Bot 在電腦關機後仍運作，請參考 [DEPLOY.md](DEPLOY.md)。專案已附
+`Dockerfile`、`compose.yaml` 與 `railway.toml`；Token 不會被包進容器。
+
+雲端版採混合 Runtime：小型 Gateway 保留在線狀態與 `@Bot` 自我介紹；
+`/card`、按鈕與選單由 `/interactions` HTTP 入口處理，每次操作才載入、更新並儲存牌局。
+
+### 塔羅
+
+- 快速入口：`/card tarot create`，從選單選 RWS 規則、牌陣與目前頻道／討論串。
+- 直接入口：`/card tarot_rws_daily create`、`tarot_rws_single`、`tarot_rws_three`、`tarot_rws_relationship`、`tarot_rws_celtic`、`tarot_rws_custom`。
+- 建立牌局時會顯示一次本局採用的 RWS 規則體系；開始抽牌後不再重複整段規則說明。
+- 開始前可洗牌、切牌；開始後由建立者逐張按「抽一張」，完成時列出位置、牌名、正逆位及靜態關鍵字。
+- Bot 不會把牌面改寫成對人生的確定判斷，也不會宣稱預測必然發生。
+
+## 測試
+
+```powershell
+$env:PYTHONPATH = "src"
+python -m unittest discover -s tests -v
+```
