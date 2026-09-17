@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock
 
 from card_party_bot.discord_app import CardPartyBot, CardsCog, TableSession, TableView
 from card_party_bot.games import BigTwoGame
+from card_party_bot.games import Phase, Player
+from card_party_bot.uno import UnoCard, UnoGame
 
 
 class DiscordCommandStructureTest(unittest.TestCase):
@@ -38,6 +40,10 @@ class DiscordCommandStructureTest(unittest.TestCase):
         self.assertEqual(CardsCog._module_for_interaction(direct), "ninety_nine")
         self.assertEqual(CardsCog._module_for_interaction(picker), "old_maid")
         self.assertIsNone(CardsCog._module_for_interaction(action))
+        uno = SimpleNamespace(
+            command=SimpleNamespace(qualified_name="card uno_party create"), data={}
+        )
+        self.assertEqual(CardsCog._module_for_interaction(uno), "uno")
 
     def test_disabled_module_rejects_new_game_ephemerally(self) -> None:
         store = SimpleNamespace(is_module_enabled=lambda *args, **kwargs: False)
@@ -66,7 +72,8 @@ class DiscordCommandStructureTest(unittest.TestCase):
                 [group.name for group in cog.card.commands],
                 [
                     "poker", "poker_big_two", "poker_old_maid", "poker_99",
-                    "poker_99_party", "werewolf",
+                    "poker_99_party", "uno", "uno_normal", "uno_jump_in",
+                    "uno_combo", "uno_party", "werewolf",
                     "tarot", "tarot_rws_daily", "tarot_rws_single",
                     "tarot_rws_three", "tarot_rws_relationship",
                     "tarot_rws_celtic", "tarot_rws_custom", "story", "oracle",
@@ -103,6 +110,15 @@ class DiscordCommandStructureTest(unittest.TestCase):
             self.assertEqual(
                 [command.name for command in cog.poker_99_party.commands], ["create"]
             )
+            self.assertEqual(
+                [command.name for command in cog.uno.commands],
+                [
+                    "create", "create-thread", "join", "leave", "start",
+                    "confirm", "hand", "table", "flip", "forget", "close",
+                ],
+            )
+            for group in (cog.uno_normal, cog.uno_jump_in, cog.uno_combo, cog.uno_party):
+                self.assertEqual([command.name for command in group.commands], ["create"])
             self.assertEqual([command.name for command in cog.werewolf.commands], ["create"])
             self.assertFalse(hasattr(cog, "poker_cheat_same"))
             self.assertFalse(hasattr(cog, "poker_cheat_sequence"))
@@ -153,6 +169,28 @@ class DiscordCommandStructureTest(unittest.TestCase):
                 [choice.value for choice in poker_location.choices],
                 ["channel", "thread"],
             )
+        finally:
+            asyncio.run(bot.close())
+
+    def test_uno_playing_table_has_public_gameplay_buttons(self) -> None:
+        bot = CardPartyBot()
+        try:
+            cog = CardsCog(bot)
+            game = UnoGame(1, mode="party")
+            game.players = [Player(1, "房主"), Player(2, "玩家")]
+            game.hands = {
+                1: [UnoCard("red", "5", 1)],
+                2: [UnoCard("blue", "5", 2)],
+            }
+            game.discard_pile = [UnoCard("red", "1", 3)]
+            game.current_color = "red"
+            game.phase = Phase.PLAYING
+            cog.tables[99] = TableSession(game)
+            labels = [item.label for item in TableView(cog, 99).children]
+            self.assertIn("出牌", labels)
+            self.assertIn("抽牌／接受罰抽", labels)
+            self.assertIn("UNO！", labels)
+            self.assertIn("抓漏喊", labels)
         finally:
             asyncio.run(bot.close())
 

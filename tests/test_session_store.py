@@ -16,6 +16,7 @@ from card_party_bot.session_store import (
 )
 from card_party_bot.tarot import TAROT_SPREADS, TarotSession
 from card_party_bot.werewolf import WerewolfGame, WerewolfPhase, WerewolfRules
+from card_party_bot.uno import UnoGame
 
 
 class SessionSerializationTest(unittest.TestCase):
@@ -157,6 +158,45 @@ class SessionStoreTest(unittest.TestCase):
 
             store.consume_admin_link(token)
             self.assertIsNone(store.get_admin_access(token))
+
+    def test_uno_party_punishment_waits_then_activates_and_clears(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionStore(Path(directory) / "state.sqlite3")
+            store.set_uno_punishment(
+                guild_id=10,
+                channel_id=20,
+                loser_id=30,
+                text="句尾",
+                position="suffix",
+            )
+            self.assertIsNone(store.active_uno_punishment(20, 30))
+            self.assertEqual(store.activate_uno_punishments(20, {99}), [])
+            activated = store.activate_uno_punishments(20, {30, 99})
+            self.assertEqual(len(activated), 1)
+            self.assertEqual(activated[0].text, "句尾")
+            self.assertIsNotNone(store.active_uno_punishment(20, 30))
+            store.clear_active_uno_punishments(20)
+            self.assertIsNone(store.active_uno_punishment(20, 30))
+
+    def test_uno_table_is_stored_as_uno_session(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionStore(Path(directory) / "state.sqlite3")
+            game = UnoGame(1, mode="party")
+            game.join(1, "房主")
+            game.join(2, "玩家")
+            store.save_table(
+                channel_id=10,
+                guild_id=20,
+                game=game,
+                thread_id=None,
+                message_id=30,
+                order_message_id=None,
+                confirming=False,
+                ready_ids=set(),
+            )
+            record = store.load_all()[0]
+            self.assertEqual(record.session_type, "uno")
+            self.assertEqual(record.game_type, "uno_party")
 
 
 if __name__ == "__main__":
