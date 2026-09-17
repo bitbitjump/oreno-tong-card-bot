@@ -17,6 +17,7 @@ GAME_MODULES: tuple[GameModule, ...] = (
     GameModule("old_maid", "抽鬼牌", "抽牌、配對與自動棄牌"),
     GameModule("ninety_nine", "99", "一般與 Party 模式共用此開關"),
     GameModule("cheat", "吹牛", "自由宣告與指定點數兩種模式共用此開關"),
+    GameModule("uno", "UNO", "一般、Jump-In、連出與 Party 模式共用此開關"),
     GameModule("tarot", "塔羅", "RWS 牌義與各種牌陣"),
     GameModule("story", "故事靈感卡", "內建與伺服器自訂故事牌庫"),
     GameModule("oracle", "Emoji 神諭卡", "內建與伺服器自訂神諭牌庫"),

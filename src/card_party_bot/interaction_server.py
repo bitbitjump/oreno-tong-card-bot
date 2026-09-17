@@ -81,7 +81,7 @@ class InteractionServer:
             invite_query = urlencode(
                 {
                     "client_id": client_id,
-                    "permissions": "395137346560",
+                    "permissions": "395674217472",
                     "integration_type": "0",
                     "scope": "bot applications.commands",
                 }

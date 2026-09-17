@@ -25,6 +25,7 @@ from .games import (
 )
 from .tarot import DrawnTarot, SpreadPosition, TAROT_CARDS, TarotSession, TarotSpread
 from .werewolf import Role, WerewolfGame, WerewolfPhase, WerewolfRules
+from .uno import UnoCard, UnoGame
 
 
 def default_database_path() -> Path:
@@ -54,6 +55,22 @@ def _parse_cards(codes: list[str]) -> list[Card]:
     return [_parse_card(code) for code in codes]
 
 
+def _uno_card(card: UnoCard) -> dict[str, Any]:
+    return {"color": card.color, "symbol": card.symbol, "serial": card.serial}
+
+
+def _uno_cards(cards: list[UnoCard]) -> list[dict[str, Any]]:
+    return [_uno_card(card) for card in cards]
+
+
+def _parse_uno_card(item: dict[str, Any]) -> UnoCard:
+    return UnoCard(item.get("color"), str(item["symbol"]), int(item["serial"]))
+
+
+def _parse_uno_cards(items: list[dict[str, Any]]) -> list[UnoCard]:
+    return [_parse_uno_card(item) for item in items]
+
+
 def _players(players: list[Player]) -> list[dict[str, Any]]:
     return [{"user_id": player.user_id, "name": player.name} for player in players]
 
@@ -62,7 +79,37 @@ def _parse_players(items: list[dict[str, Any]]) -> list[Player]:
     return [Player(int(item["user_id"]), str(item["name"])) for item in items]
 
 
-def serialize_game(game: CardGame) -> tuple[str, dict[str, Any]]:
+def serialize_game(game: CardGame | UnoGame) -> tuple[str, dict[str, Any]]:
+    if isinstance(game, UnoGame):
+        return f"uno_{game.mode}", {
+            "host_id": game.host_id,
+            "mode": game.mode,
+            "draw_stacking": game.draw_stacking,
+            "cross_stacking": game.cross_stacking,
+            "draw_to_play": game.draw_to_play,
+            "challenge_enabled": game.challenge_enabled,
+            "penalty": game.penalty,
+            "players": _players(game.players),
+            "hands": {str(uid): _uno_cards(hand) for uid, hand in game.hands.items()},
+            "phase": game.phase.value,
+            "turn_index": game.turn_index,
+            "direction": game.direction,
+            "draw_pile": _uno_cards(game.draw_pile),
+            "discard_pile": _uno_cards(game.discard_pile),
+            "current_color": game.current_color,
+            "pending_draw_count": game.pending_draw_count,
+            "pending_draw_type": game.pending_draw_type,
+            "wdf_player_id": game.wdf_player_id,
+            "wdf_target_id": game.wdf_target_id,
+            "wdf_had_color": game.wdf_had_color,
+            "uno_candidate_id": game.uno_candidate_id,
+            "uno_declared": game.uno_declared,
+            "drawn_card_uid": game.drawn_card_uid,
+            "needs_initial_color": game.needs_initial_color,
+            "winner_id": game.winner_id,
+            "loser_id": game.loser_id,
+            "log": list(game.log),
+        }
     common: dict[str, Any] = {
         "host_id": game.host_id,
         "players": _players(game.players),
@@ -148,7 +195,40 @@ def serialize_game(game: CardGame) -> tuple[str, dict[str, Any]]:
     raise TypeError(f"Unsupported game: {type(game)!r}")
 
 
-def deserialize_game(game_type: str, state: dict[str, Any]) -> CardGame:
+def deserialize_game(game_type: str, state: dict[str, Any]) -> CardGame | UnoGame:
+    if game_type.startswith("uno_"):
+        game = UnoGame(
+            int(state["host_id"]),
+            mode=str(state.get("mode", game_type.removeprefix("uno_"))),
+            draw_stacking=bool(state.get("draw_stacking", True)),
+            cross_stacking=bool(state.get("cross_stacking", False)),
+            draw_to_play=bool(state.get("draw_to_play", True)),
+            challenge_enabled=bool(state.get("challenge_enabled", True)),
+            penalty=int(state.get("penalty", 2)),
+        )
+        game.players = _parse_players(state["players"])
+        game.hands = {
+            int(uid): _parse_uno_cards(cards) for uid, cards in state["hands"].items()
+        }
+        game.phase = Phase(state["phase"])
+        game.turn_index = int(state["turn_index"])
+        game.direction = int(state["direction"])
+        game.draw_pile = _parse_uno_cards(state["draw_pile"])
+        game.discard_pile = _parse_uno_cards(state["discard_pile"])
+        game.current_color = state["current_color"]
+        game.pending_draw_count = int(state["pending_draw_count"])
+        game.pending_draw_type = state["pending_draw_type"]
+        game.wdf_player_id = state["wdf_player_id"]
+        game.wdf_target_id = state["wdf_target_id"]
+        game.wdf_had_color = state["wdf_had_color"]
+        game.uno_candidate_id = state["uno_candidate_id"]
+        game.uno_declared = bool(state["uno_declared"])
+        game.drawn_card_uid = state["drawn_card_uid"]
+        game.needs_initial_color = bool(state["needs_initial_color"])
+        game.winner_id = state["winner_id"]
+        game.loser_id = state["loser_id"]
+        game.log = [str(item) for item in state["log"]]
+        return game
     if game_type == "big_two":
         game: CardGame = BigTwoGame(
             int(state["host_id"]), include_jokers=bool(state["include_jokers"])
@@ -403,6 +483,16 @@ class AdminAccess:
     expires_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class UnoPunishment:
+    guild_id: int
+    channel_id: int
+    loser_id: int
+    text: str
+    position: str
+    active: bool
+
+
 class SessionStore:
     """Durable game state shared by restarts and future request runtimes."""
 
@@ -457,11 +547,24 @@ class SessionStore:
                     expires_at TEXT NOT NULL
                 )
                 """
+        punishment_sql = """
+                CREATE TABLE IF NOT EXISTS uno_punishments (
+                    guild_id BIGINT NOT NULL,
+                    channel_id BIGINT NOT NULL,
+                    loser_id BIGINT NOT NULL,
+                    text TEXT NOT NULL,
+                    position TEXT NOT NULL,
+                    active BOOLEAN NOT NULL DEFAULT FALSE,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (channel_id, loser_id)
+                )
+                """
         with self._connection() as connection:
             connection.execute(table_sql)
             connection.execute(index_sql)
             connection.execute(module_sql)
             connection.execute(admin_sql)
+            connection.execute(punishment_sql)
 
     def _sql(self, query: str) -> str:
         if self.uses_postgres:
@@ -498,7 +601,7 @@ class SessionStore:
         *,
         channel_id: int,
         guild_id: int,
-        game: CardGame,
+        game: CardGame | UnoGame,
         thread_id: int | None,
         message_id: int | None,
         order_message_id: int | None,
@@ -509,7 +612,7 @@ class SessionStore:
         self._upsert(
             channel_id=channel_id,
             guild_id=guild_id,
-            session_type="poker",
+            session_type="uno" if isinstance(game, UnoGame) else "poker",
             game_type=game_type,
             owner_id=game.host_id,
             thread_id=thread_id,
@@ -792,3 +895,97 @@ class SessionStore:
                 self._sql("DELETE FROM admin_links WHERE token_hash = ?"),
                 (self._token_hash(token),),
             )
+
+    def set_uno_punishment(
+        self,
+        *,
+        guild_id: int,
+        channel_id: int,
+        loser_id: int,
+        text: str,
+        position: str,
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                self._sql("""
+                INSERT INTO uno_punishments
+                (guild_id, channel_id, loser_id, text, position, active, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(channel_id, loser_id) DO UPDATE SET
+                    guild_id = excluded.guild_id,
+                    text = excluded.text,
+                    position = excluded.position,
+                    active = excluded.active,
+                    updated_at = excluded.updated_at
+                """),
+                (
+                    guild_id,
+                    channel_id,
+                    loser_id,
+                    text,
+                    position,
+                    False if self.uses_postgres else 0,
+                    _now(),
+                ),
+            )
+
+    def activate_uno_punishments(
+        self, channel_id: int, player_ids: set[int]
+    ) -> list[UnoPunishment]:
+        if not player_ids:
+            return []
+        with self._connection() as connection:
+            rows = connection.execute(
+                self._sql(
+                    "SELECT * FROM uno_punishments WHERE channel_id = ? AND active = ?"
+                ),
+                (channel_id, False if self.uses_postgres else 0),
+            ).fetchall()
+            matched = [row for row in rows if int(row["loser_id"]) in player_ids]
+            for row in matched:
+                connection.execute(
+                    self._sql(
+                        "UPDATE uno_punishments SET active = ?, updated_at = ? "
+                        "WHERE channel_id = ? AND loser_id = ?"
+                    ),
+                    (
+                        True if self.uses_postgres else 1,
+                        _now(),
+                        channel_id,
+                        int(row["loser_id"]),
+                    ),
+                )
+        return [self._punishment(row, active=True) for row in matched]
+
+    def active_uno_punishment(
+        self, channel_id: int, user_id: int
+    ) -> UnoPunishment | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                self._sql(
+                    "SELECT * FROM uno_punishments WHERE channel_id = ? "
+                    "AND loser_id = ? AND active = ?"
+                ),
+                (channel_id, user_id, True if self.uses_postgres else 1),
+            ).fetchone()
+        return None if row is None else self._punishment(row, active=True)
+
+    def clear_active_uno_punishments(self, channel_id: int) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                self._sql(
+                    "DELETE FROM uno_punishments WHERE channel_id = ? AND active = ?"
+                ),
+                (channel_id, True if self.uses_postgres else 1),
+            )
+
+    @staticmethod
+    def _punishment(row: Any, *, active: bool) -> UnoPunishment:
+        return UnoPunishment(
+            guild_id=int(row["guild_id"]),
+            channel_id=int(row["channel_id"]),
+            loser_id=int(row["loser_id"]),
+            text=str(row["text"]),
+            position=str(row["position"]),
+            active=active,
+        )

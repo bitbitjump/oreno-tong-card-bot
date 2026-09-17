@@ -44,6 +44,7 @@ from .session_store import (
 )
 from .tarot import SpreadPosition, TAROT_SPREADS, TarotSession, TarotSpread
 from .werewolf import ROLE_NAMES, Role, WerewolfGame, WerewolfPhase, WerewolfRules
+from .uno import COLOR_NAMES, COLORS, MODE_NAMES, SYMBOL_NAMES, UnoCard, UnoGame, uno_cards_text
 
 
 SOURCE_CHOICES = [
@@ -63,6 +64,12 @@ LOCATION_CHOICES = [
     app_commands.Choice(name="目前頻道", value="channel"),
     app_commands.Choice(name="自動開討論串", value="thread"),
 ]
+UNO_MODE_CHOICES = [
+    app_commands.Choice(name="一般模式", value="normal"),
+    app_commands.Choice(name="Jump-In 模式", value="jump_in"),
+    app_commands.Choice(name="連出模式", value="combo"),
+    app_commands.Choice(name="Party 模式", value="party"),
+]
 TAROT_LOCATION_CHOICES = [
     app_commands.Choice(name="目前頻道", value="channel"),
     app_commands.Choice(name="私人討論串", value="private_thread"),
@@ -72,7 +79,7 @@ CUSTOM_EMOJI_RE = re.compile(r"^<(a?):([A-Za-z0-9_]+):(\d+)>$")
 
 @dataclass(slots=True)
 class TableSession:
-    game: CardGame | BluffGame
+    game: CardGame | BluffGame | UnoGame
     guild_id: int = 0
     message: discord.Message | discord.PartialMessage | None = None
     message_id: int | None = None
@@ -497,6 +504,180 @@ class BluffPlayView(discord.ui.View):
         self.add_item(BluffSubmitButton(self, min(4, len(chunks))))
 
 
+class UnoHandSelect(discord.ui.Select):
+    def __init__(
+        self,
+        owner: "UnoHandView",
+        group: int,
+        cards: list[UnoCard],
+    ) -> None:
+        self.owner = owner
+        self.group = group
+        super().__init__(
+            placeholder=f"選牌（第 {group + 1} 區）",
+            min_values=0,
+            max_values=(len(cards) if owner.combo else 1),
+            options=[discord.SelectOption(label=card.label, value=card.uid) for card in cards],
+            row=group,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner.user_id:
+            await interaction.response.send_message("這不是你的手牌選單。", ephemeral=True)
+            return
+        self.owner.selected[self.group] = list(self.values)
+        amount = sum(len(values) for values in self.owner.selected.values())
+        await interaction.response.send_message(f"目前選了 {amount} 張。", ephemeral=True)
+
+
+class UnoSubmitButton(discord.ui.Button):
+    def __init__(self, owner: "UnoHandView", row: int) -> None:
+        self.owner = owner
+        super().__init__(label="確認出牌", style=discord.ButtonStyle.success, row=row)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner.user_id:
+            await interaction.response.send_message("這不是你的手牌選單。", ephemeral=True)
+            return
+        values = [
+            uid
+            for group in sorted(self.owner.selected)
+            for uid in self.owner.selected[group]
+        ]
+        if not values:
+            await interaction.response.send_message("請至少選擇一張牌。", ephemeral=True)
+            return
+        if not self.owner.combo and len(values) != 1:
+            await interaction.response.send_message("這個模式一次只能出一張牌。", ephemeral=True)
+            return
+        await self.owner.cog.prepare_uno_play(
+            interaction, self.owner.channel_id, self.owner.user_id, values
+        )
+
+
+class UnoHandView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=120)
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        game = cast(UnoGame, cog.tables[channel_id].game)
+        self.combo = game.mode == "combo"
+        legal_ids = {card.uid for card in game.legal_cards(user_id)}
+        cards = [card for card in game.hand(user_id) if card.uid in legal_ids]
+        chunks = [cards[index:index + 25] for index in range(0, len(cards), 25)][:4]
+        self.selected: dict[int, list[str]] = {}
+        for group, chunk in enumerate(chunks):
+            self.selected[group] = []
+            self.add_item(UnoHandSelect(self, group, chunk))
+        self.add_item(UnoSubmitButton(self, len(chunks)))
+
+
+class UnoColorView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        card_uids: list[str] | None,
+    ) -> None:
+        super().__init__(timeout=90)
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.card_uids = card_uids
+        for color in COLORS:
+            button = discord.ui.Button(
+                label=COLOR_NAMES[color],
+                style=discord.ButtonStyle.primary,
+                custom_id=f"card:uno:{channel_id}:color:{color}",
+            )
+            button.callback = self._callback(color)
+            self.add_item(button)
+
+    def _callback(self, color: str):
+        async def callback(interaction: discord.Interaction) -> None:
+            if interaction.user.id != self.user_id:
+                await interaction.response.send_message("這不是你的選色按鈕。", ephemeral=True)
+                return
+            if self.card_uids is None:
+                await self.cog.choose_uno_initial_color(interaction, self.channel_id, color)
+            else:
+                await self.cog.submit_uno_play(
+                    interaction, self.channel_id, self.card_uids, chosen_color=color
+                )
+
+        return callback
+
+
+class UnoTargetSelect(discord.ui.Select):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        card_uids: list[str],
+    ) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.card_uids = card_uids
+        game = cast(UnoGame, cog.tables[channel_id].game)
+        super().__init__(
+            placeholder="選擇要交換整副手牌的玩家",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label=player.name, value=str(player.user_id))
+                for player in game.players
+                if player.user_id != user_id
+            ],
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的交換選單。", ephemeral=True)
+            return
+        await self.cog.submit_uno_play(
+            interaction,
+            self.channel_id,
+            self.card_uids,
+            target_id=int(self.values[0]),
+        )
+
+
+class UnoTargetView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        card_uids: list[str],
+    ) -> None:
+        super().__init__(timeout=90)
+        self.add_item(UnoTargetSelect(cog, channel_id, user_id, card_uids))
+
+
+class UnoPunishmentModal(discord.ui.Modal, title="設定 Party 文字懲罰"):
+    text = discord.ui.TextInput(
+        label="安全短句",
+        placeholder="例如：今天也要相信牌運",
+        min_length=1,
+        max_length=80,
+    )
+
+    def __init__(self, cog: "CardsCog", channel_id: int, position: str) -> None:
+        super().__init__()
+        self.cog = cog
+        self.channel_id = channel_id
+        self.position = position
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.cog.save_uno_punishment(
+            interaction, self.channel_id, str(self.text.value), self.position
+        )
+
+
 class TableView(discord.ui.View):
     def __init__(self, cog: "CardsCog", channel_id: int) -> None:
         super().__init__(timeout=None)
@@ -529,7 +710,19 @@ class TableView(discord.ui.View):
                     )
         elif game.phase is Phase.PLAYING:
             self._button("看手牌", discord.ButtonStyle.secondary, "hand", self._hand)
-            if isinstance(game, BigTwoGame):
+            if isinstance(game, UnoGame):
+                if game.needs_initial_color:
+                    self._button("選擇起始顏色", discord.ButtonStyle.primary, "initial_color", self._uno_initial_color)
+                else:
+                    self._button("出牌", discord.ButtonStyle.success, "play", self._play)
+                    self._button("抽牌／接受罰抽", discord.ButtonStyle.primary, "uno_draw", self._uno_draw)
+                    if game.drawn_card_uid is not None:
+                        self._button("保留抽牌並結束回合", discord.ButtonStyle.secondary, "uno_finish_draw", self._uno_finish_draw, row=1)
+                    self._button("UNO！", discord.ButtonStyle.primary, "uno_call", self._uno_call, row=1)
+                    self._button("抓漏喊", discord.ButtonStyle.danger, "uno_catch", self._uno_catch, row=1)
+                    if game.challenge_enabled and game.wdf_target_id is not None:
+                        self._button("Challenge +4", discord.ButtonStyle.danger, "uno_challenge", self._uno_challenge, row=1)
+            elif isinstance(game, BigTwoGame):
                 self._button("出牌", discord.ButtonStyle.success, "play", self._play)
                 self._button("Pass", discord.ButtonStyle.danger, "pass", self._pass)
             elif isinstance(game, NinetyNineGame):
@@ -560,6 +753,14 @@ class TableView(discord.ui.View):
         else:
             self._button("再來一局", discord.ButtonStyle.success, "replay", self._start)
             self._button("關桌", discord.ButtonStyle.danger, "close", self._close)
+            if (
+                isinstance(game, UnoGame)
+                and game.mode == "party"
+                and game.winner_id is not None
+                and game.loser_id is not None
+            ):
+                self._button("設定前綴懲罰", discord.ButtonStyle.primary, "uno_prefix", self._uno_prefix, row=1)
+                self._button("設定後綴懲罰", discord.ButtonStyle.primary, "uno_suffix", self._uno_suffix, row=1)
 
     def _button(
         self,
@@ -607,6 +808,8 @@ class TableView(discord.ui.View):
         session = self.cog.tables.get(self.channel_id)
         if session is not None and isinstance(session.game, NinetyNineGame):
             await self.cog.show_ninety_nine_picker(interaction, self.channel_id)
+        elif session is not None and isinstance(session.game, UnoGame):
+            await self.cog.show_uno_picker(interaction, self.channel_id)
         elif session is not None and isinstance(session.game, CheatGame):
             await self.cog.show_cheat_picker(interaction, self.channel_id)
         elif session is not None and isinstance(session.game, BluffGame):
@@ -646,6 +849,30 @@ class TableView(discord.ui.View):
 
     async def _draw(self, interaction: discord.Interaction) -> None:
         await self.cog.show_old_maid_picker(interaction, self.channel_id)
+
+    async def _uno_draw(self, interaction: discord.Interaction) -> None:
+        await self.cog.draw_uno(interaction, self.channel_id)
+
+    async def _uno_finish_draw(self, interaction: discord.Interaction) -> None:
+        await self.cog.finish_uno_draw(interaction, self.channel_id)
+
+    async def _uno_call(self, interaction: discord.Interaction) -> None:
+        await self.cog.call_uno(interaction, self.channel_id)
+
+    async def _uno_catch(self, interaction: discord.Interaction) -> None:
+        await self.cog.catch_uno(interaction, self.channel_id)
+
+    async def _uno_challenge(self, interaction: discord.Interaction) -> None:
+        await self.cog.challenge_uno_wild4(interaction, self.channel_id)
+
+    async def _uno_initial_color(self, interaction: discord.Interaction) -> None:
+        await self.cog.show_uno_initial_color(interaction, self.channel_id)
+
+    async def _uno_prefix(self, interaction: discord.Interaction) -> None:
+        await self.cog.open_uno_punishment(interaction, self.channel_id, "prefix")
+
+    async def _uno_suffix(self, interaction: discord.Interaction) -> None:
+        await self.cog.open_uno_punishment(interaction, self.channel_id, "suffix")
 
 
 class TarotView(discord.ui.View):
@@ -928,6 +1155,11 @@ class CardsCog(commands.Cog):
     poker_99_party = app_commands.Group(
         name="poker_99_party", description="99 Party 模式", parent=card
     )
+    uno = app_commands.Group(name="uno", description="UNO 快速建立與共同操作", parent=card)
+    uno_normal = app_commands.Group(name="uno_normal", description="UNO 一般模式", parent=card)
+    uno_jump_in = app_commands.Group(name="uno_jump_in", description="UNO Jump-In 模式", parent=card)
+    uno_combo = app_commands.Group(name="uno_combo", description="UNO 連出模式", parent=card)
+    uno_party = app_commands.Group(name="uno_party", description="UNO Party 模式", parent=card)
     werewolf = app_commands.Group(name="werewolf", description="狼人殺", parent=card)
     tarot = app_commands.Group(name="tarot", description="塔羅快速建立", parent=card)
     tarot_rws_daily = app_commands.Group(
@@ -981,6 +1213,8 @@ class CardsCog(commands.Cog):
             return "old_maid"
         if qualified_name.startswith(("card poker_99", "card poker_99_party")):
             return "ninety_nine"
+        if qualified_name.startswith(("card uno", "card uno_")):
+            return "uno"
         if qualified_name.startswith("card werewolf"):
             return "werewolf"
         if qualified_name.startswith("card tarot"):
@@ -1027,7 +1261,7 @@ class CardsCog(commands.Cog):
         restored = 0
         for stored in self.session_store.load_all():
             try:
-                if stored.session_type == "poker":
+                if stored.session_type in {"poker", "uno"}:
                     session = TableSession(
                         deserialize_game(stored.game_type, stored.state),
                         guild_id=stored.guild_id,
@@ -1220,6 +1454,178 @@ class CardsCog(commands.Cog):
             ),
             location.value,
         )
+
+    @uno.command(name="create", description="用選單在目前頻道建立 UNO")
+    @app_commands.choices(mode=UNO_MODE_CHOICES)
+    @app_commands.guild_only()
+    async def uno_quick_create(
+        self,
+        interaction: discord.Interaction,
+        mode: app_commands.Choice[str],
+        draw_stacking: bool = True,
+        cross_stacking: bool = False,
+        draw_to_play: bool = True,
+        challenge: bool = True,
+        penalty: app_commands.Range[int, 1, 20] = 2,
+    ) -> None:
+        await self._create_direct_table(
+            interaction,
+            self._new_uno_game(
+                interaction,
+                mode.value,
+                draw_stacking,
+                cross_stacking,
+                draw_to_play,
+                challenge,
+                penalty,
+            ),
+            "channel",
+        )
+
+    @uno.command(name="create-thread", description="用選單建立 UNO 公開討論串")
+    @app_commands.choices(mode=UNO_MODE_CHOICES)
+    @app_commands.guild_only()
+    async def uno_quick_create_thread(
+        self,
+        interaction: discord.Interaction,
+        mode: app_commands.Choice[str],
+        draw_stacking: bool = True,
+        cross_stacking: bool = False,
+        draw_to_play: bool = True,
+        challenge: bool = True,
+        penalty: app_commands.Range[int, 1, 20] = 2,
+    ) -> None:
+        await self._create_direct_table(
+            interaction,
+            self._new_uno_game(
+                interaction,
+                mode.value,
+                draw_stacking,
+                cross_stacking,
+                draw_to_play,
+                challenge,
+                penalty,
+            ),
+            "thread",
+        )
+
+    async def _direct_uno_create(
+        self,
+        interaction: discord.Interaction,
+        mode: str,
+        location: app_commands.Choice[str],
+        draw_stacking: bool,
+        cross_stacking: bool,
+        draw_to_play: bool,
+        challenge: bool,
+        penalty: int,
+    ) -> None:
+        await self._create_direct_table(
+            interaction,
+            self._new_uno_game(
+                interaction,
+                mode,
+                draw_stacking,
+                cross_stacking,
+                draw_to_play,
+                challenge,
+                penalty,
+            ),
+            location.value,
+        )
+
+    @uno_normal.command(name="create", description="建立 UNO 一般模式")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def uno_normal_create(
+        self, interaction: discord.Interaction, location: app_commands.Choice[str],
+        draw_stacking: bool = True, cross_stacking: bool = False,
+        draw_to_play: bool = True, challenge: bool = True,
+        penalty: app_commands.Range[int, 1, 20] = 2,
+    ) -> None:
+        await self._direct_uno_create(interaction, "normal", location, draw_stacking, cross_stacking, draw_to_play, challenge, penalty)
+
+    @uno_jump_in.command(name="create", description="建立 UNO Jump-In 模式")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def uno_jump_in_create(
+        self, interaction: discord.Interaction, location: app_commands.Choice[str],
+        draw_stacking: bool = True, cross_stacking: bool = False,
+        draw_to_play: bool = True, challenge: bool = True,
+        penalty: app_commands.Range[int, 1, 20] = 2,
+    ) -> None:
+        await self._direct_uno_create(interaction, "jump_in", location, draw_stacking, cross_stacking, draw_to_play, challenge, penalty)
+
+    @uno_combo.command(name="create", description="建立 UNO 連出模式")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def uno_combo_create(
+        self, interaction: discord.Interaction, location: app_commands.Choice[str],
+        draw_stacking: bool = True, cross_stacking: bool = False,
+        draw_to_play: bool = True, challenge: bool = True,
+        penalty: app_commands.Range[int, 1, 20] = 2,
+    ) -> None:
+        await self._direct_uno_create(interaction, "combo", location, draw_stacking, cross_stacking, draw_to_play, challenge, penalty)
+
+    @uno_party.command(name="create", description="建立 UNO Party 模式")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.guild_only()
+    async def uno_party_create(
+        self, interaction: discord.Interaction, location: app_commands.Choice[str],
+        draw_stacking: bool = True, cross_stacking: bool = False,
+        draw_to_play: bool = True, challenge: bool = True,
+        penalty: app_commands.Range[int, 1, 20] = 2,
+    ) -> None:
+        await self._direct_uno_create(interaction, "party", location, draw_stacking, cross_stacking, draw_to_play, challenge, penalty)
+
+    @uno.command(name="join", description="加入目前頻道的 UNO 牌桌")
+    @app_commands.guild_only()
+    async def uno_join(self, interaction: discord.Interaction) -> None:
+        await self.join_table(interaction, interaction.channel_id)
+
+    @uno.command(name="leave", description="在開局前離開 UNO 牌桌")
+    @app_commands.guild_only()
+    async def uno_leave(self, interaction: discord.Interaction) -> None:
+        await self.leave_table(interaction, interaction.channel_id)
+
+    @uno.command(name="start", description="由房主開始或再玩一局")
+    @app_commands.guild_only()
+    async def uno_start(self, interaction: discord.Interaction) -> None:
+        await self.start_table(interaction, interaction.channel_id)
+
+    @uno.command(name="confirm", description="確認參加即將開始的 UNO 牌局")
+    @app_commands.guild_only()
+    async def uno_confirm(self, interaction: discord.Interaction) -> None:
+        await self.confirm_table(interaction, interaction.channel_id)
+
+    @uno.command(name="hand", description="私下查看自己的 UNO 手牌")
+    @app_commands.guild_only()
+    async def uno_hand(self, interaction: discord.Interaction) -> None:
+        await self.show_hand(interaction, interaction.channel_id)
+
+    @uno.command(name="table", description="查看目前 UNO 牌桌狀態")
+    @app_commands.guild_only()
+    async def uno_table(self, interaction: discord.Interaction) -> None:
+        session = self._session(interaction.channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "這個頻道目前沒有 UNO 牌桌。")
+            return
+        await interaction.response.send_message(embed=self.make_embed(session.game, session), ephemeral=True)
+
+    @uno.command(name="flip", description="掀翻 UNO 牌桌並立即中斷遊戲")
+    @app_commands.guild_only()
+    async def uno_flip(self, interaction: discord.Interaction) -> None:
+        await self.end_table(interaction, interaction.channel_id, delete_thread=False, flipped=True)
+
+    @uno.command(name="forget", description="牌局結束後刪除目前遊戲討論串")
+    @app_commands.guild_only()
+    async def uno_forget(self, interaction: discord.Interaction) -> None:
+        await self.forget_thread(interaction, interaction.channel_id)
+
+    @uno.command(name="close", description="由房主關閉目前 UNO 牌桌")
+    @app_commands.guild_only()
+    async def uno_close(self, interaction: discord.Interaction) -> None:
+        await self.close_table(interaction, interaction.channel_id)
 
     @tarot.command(name="create", description="用選單建立塔羅牌局")
     @app_commands.choices(
@@ -2078,8 +2484,24 @@ class CardsCog(commands.Cog):
                 session.game.start(session.game.host_id)
                 session.confirming = False
                 session.ready_ids.clear()
+                activated = []
+                if isinstance(session.game, UnoGame) and session.game.mode == "party" and channel_id is not None:
+                    activated = self.session_store.activate_uno_punishments(
+                        channel_id, player_ids
+                    )
                 await self._ack_and_refresh(interaction, session, "全員確認，牌局開始！")
                 await self._announce_order(session, interaction.channel)
+                if activated and interaction.channel is not None:
+                    if self.bot.intents.message_content:
+                        names = "、".join(f"<@{item.loser_id}>" for item in activated)
+                        await interaction.channel.send(
+                            f"Party 文字懲罰已對 {names} 生效，直到本局結束或被掀桌。",
+                            allowed_mentions=discord.AllowedMentions(users=True),
+                        )
+                    else:
+                        await interaction.channel.send(
+                            "本局有 Party 文字懲罰，但機器人未啟用 Message Content Intent；牌局可正常進行，僅停用文字代理。"
+                        )
                 if channel_id is not None:
                     self._persist_table(channel_id)
         except GameError as error:
@@ -2197,6 +2619,7 @@ class CardsCog(commands.Cog):
             self.closed_thread_hosts[channel_id] = session.game.host_id
         self.tables.pop(channel_id, None)
         self.session_store.delete(channel_id)
+        self.session_store.clear_active_uno_punishments(channel_id)
         await self._unpin_order(session)
         closed_text = "(╯°□°）╯︵ ┻━┻ 牌桌已被房主掀翻，遊戲立刻中斷。" if flipped else "牌桌已由房主關閉。"
         if interaction.message is not None:
@@ -2219,7 +2642,291 @@ class CardsCog(commands.Cog):
         if session.game.phase is Phase.LOBBY:
             await self._error(interaction, "牌局還沒開始。")
             return
-        await interaction.response.send_message(f"你的手牌：\n{cards_text(hand)}", ephemeral=True)
+        hand_text = uno_cards_text(hand) if isinstance(session.game, UnoGame) else cards_text(hand)
+        await interaction.response.send_message(f"你的手牌：\n{hand_text}", ephemeral=True)
+
+    async def show_uno_picker(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "這不是 UNO 牌桌。")
+            return
+        game = session.game
+        legal = game.legal_cards(interaction.user.id)
+        if not legal:
+            await self._error(
+                interaction,
+                "目前沒有可出的牌；若輪到你，請按「抽牌／接受罰抽」。",
+            )
+            return
+        suffix = "可選多張相同數字或 symbol。" if game.mode == "combo" else "請選一張牌。"
+        await interaction.response.send_message(
+            f"你的手牌：\n{uno_cards_text(game.hand(interaction.user.id))}\n\n{suffix}",
+            view=UnoHandView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def prepare_uno_play(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        user_id: int,
+        card_uids: list[str],
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "UNO 牌桌已經不存在。")
+            return
+        hand = {card.uid: card for card in session.game.hand(user_id)}
+        if any(uid not in hand for uid in card_uids):
+            await self._error(interaction, "選取的牌已失效，請重新打開手牌。")
+            return
+        first = hand[card_uids[0]]
+        if first.is_wild:
+            await interaction.response.edit_message(
+                content="請選擇接下來的顏色：",
+                view=UnoColorView(self, channel_id, user_id, card_uids),
+            )
+            return
+        if session.game.mode == "party" and first.symbol == "7":
+            await interaction.response.edit_message(
+                content="請選擇要交換整副手牌的玩家：",
+                view=UnoTargetView(self, channel_id, user_id, card_uids),
+            )
+            return
+        await self.submit_uno_play(interaction, channel_id, card_uids)
+
+    async def submit_uno_play(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        card_uids: list[str],
+        *,
+        chosen_color: str | None = None,
+        target_id: int | None = None,
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "UNO 牌桌已經不存在。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.play(
+                    interaction.user.id,
+                    card_uids,
+                    chosen_color=chosen_color,
+                    target_id=target_id,
+                )
+                if interaction.response.is_done():
+                    await interaction.followup.send(message, ephemeral=True)
+                else:
+                    await interaction.response.edit_message(content=message, view=None)
+                if interaction.channel is not None:
+                    await interaction.channel.send(
+                        message,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                await self._after_action(session, channel_id, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def draw_uno(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "這不是 UNO 牌桌。")
+            return
+        try:
+            async with session.lock:
+                drawn, message = session.game.draw(interaction.user.id)
+                private = f"{message}\n你抽到：{uno_cards_text(drawn)}"
+                await interaction.response.send_message(private, ephemeral=True)
+                if interaction.channel is not None:
+                    await interaction.channel.send(message)
+                await self._after_action(session, channel_id, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def finish_uno_draw(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "這不是 UNO 牌桌。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.finish_draw(interaction.user.id)
+                await self._ack_and_refresh(interaction, session, message)
+                await self._announce_turn(session, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def call_uno(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "這不是 UNO 牌桌。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.call_uno(interaction.user.id)
+                await interaction.response.send_message(message)
+                await self._refresh(session, channel_id)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def catch_uno(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "這不是 UNO 牌桌。")
+            return
+        try:
+            async with session.lock:
+                _, message = session.game.catch_uno(interaction.user.id)
+                await interaction.response.send_message(message)
+                await self._refresh(session, channel_id)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def challenge_uno_wild4(
+        self, interaction: discord.Interaction, channel_id: int
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "這不是 UNO 牌桌。")
+            return
+        try:
+            async with session.lock:
+                _, _, message = session.game.challenge_wild4(interaction.user.id)
+                await interaction.response.send_message(message)
+                await self._refresh(session, channel_id)
+                await self._announce_turn(session, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def show_uno_initial_color(
+        self, interaction: discord.Interaction, channel_id: int
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "這不是 UNO 牌桌。")
+            return
+        if interaction.user.id != session.game.current_player_id:
+            await self._error(interaction, "只有本局第一位玩家可以選擇起始顏色。")
+            return
+        await interaction.response.send_message(
+            "起始牌是黑牌，請選擇起始顏色：",
+            view=UnoColorView(self, channel_id, interaction.user.id, None),
+            ephemeral=True,
+        )
+
+    async def choose_uno_initial_color(
+        self, interaction: discord.Interaction, channel_id: int, color: str
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "UNO 牌桌已經不存在。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.choose_initial_color(interaction.user.id, color)
+                await interaction.response.edit_message(content=message, view=None)
+                await self._refresh(session, channel_id)
+                await self._announce_turn(session, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def open_uno_punishment(
+        self, interaction: discord.Interaction, channel_id: int, position: str
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "UNO 牌桌已經不存在。")
+            return
+        game = session.game
+        if game.mode != "party" or game.phase is not Phase.FINISHED:
+            await self._error(interaction, "只有已結束的 UNO Party 可以設定勝者懲罰。")
+            return
+        if interaction.user.id != game.winner_id:
+            await self._error(interaction, "只有本局勝者可以設定文字懲罰。")
+            return
+        await interaction.response.send_modal(UnoPunishmentModal(self, channel_id, position))
+
+    async def save_uno_punishment(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        text: str,
+        position: str,
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, UnoGame):
+            await self._error(interaction, "UNO 牌桌已經不存在。")
+            return
+        game = session.game
+        if game.mode != "party" or game.winner_id != interaction.user.id or game.loser_id is None:
+            await self._error(interaction, "你不是這局 Party 的勝者，不能設定懲罰。")
+            return
+        cleaned = " ".join(text.replace("@everyone", "everyone").replace("@here", "here").split())
+        if not cleaned:
+            await self._error(interaction, "懲罰文字不能是空白。")
+            return
+        self.session_store.set_uno_punishment(
+            guild_id=session.guild_id,
+            channel_id=channel_id,
+            loser_id=game.loser_id,
+            text=cleaned[:80],
+            position=position,
+        )
+        placement = "前綴" if position == "prefix" else "後綴"
+        note = ""
+        if not self.bot.intents.message_content:
+            note = "\n目前未啟用 Message Content Intent，已保存設定，但文字代理會停用並在開局時提示。"
+        await interaction.response.send_message(
+            f"已替 <@{game.loser_id}> 保存{placement}懲罰；他下次在這裡參加 Party 時生效。{note}",
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+
+    async def proxy_uno_punishment(self, message: discord.Message) -> bool:
+        if message.author.bot or message.webhook_id is not None or not message.content:
+            return False
+        punishment = self.session_store.active_uno_punishment(
+            message.channel.id, message.author.id
+        )
+        if punishment is None or not self.bot.intents.message_content:
+            return False
+        channel = message.channel
+        parent = channel.parent if isinstance(channel, discord.Thread) else channel
+        if not isinstance(parent, discord.TextChannel):
+            return False
+        me = parent.guild.me
+        permissions = parent.permissions_for(me) if me is not None else None
+        if permissions is None or not permissions.manage_messages or not permissions.manage_webhooks:
+            return False
+        try:
+            webhooks = await parent.webhooks()
+            webhook = next(
+                (item for item in webhooks if item.name == "Oreno Tong 文字懲罰"),
+                None,
+            )
+            if webhook is None:
+                webhook = await parent.create_webhook(
+                    name="Oreno Tong 文字懲罰", reason="UNO Party 文字懲罰"
+                )
+            content = (
+                f"{punishment.text} {message.content}"
+                if punishment.position == "prefix"
+                else f"{message.content} {punishment.text}"
+            )
+            kwargs = {
+                "content": content,
+                "username": display_name(message.author)[:80],
+                "avatar_url": message.author.display_avatar.url,
+                "allowed_mentions": discord.AllowedMentions.none(),
+            }
+            if isinstance(channel, discord.Thread):
+                kwargs["thread"] = channel
+            await webhook.send(**kwargs)
+            await message.delete()
+            return True
+        except (discord.Forbidden, discord.HTTPException, discord.NotFound):
+            return False
 
     async def show_big_two_picker(self, interaction: discord.Interaction, channel_id: int) -> None:
         session = self._session(channel_id)
@@ -2619,7 +3326,7 @@ class CardsCog(commands.Cog):
     async def _create_direct_table(
         self,
         interaction: discord.Interaction,
-        game: CardGame,
+        game: CardGame | UnoGame,
         location: str,
     ) -> None:
         game.join(interaction.user.id, display_name(interaction.user))
@@ -3630,7 +4337,7 @@ class CardsCog(commands.Cog):
             self.session_store.delete(main_thread_id)
 
     def make_embed(
-        self, game: CardGame | BluffGame, session: TableSession | None = None
+        self, game: CardGame | BluffGame | UnoGame, session: TableSession | None = None
     ) -> discord.Embed:
         colors = {Phase.LOBBY: 0x5865F2, Phase.PLAYING: 0x2ECC71, Phase.FINISHED: 0xF1C40F}
         embed = discord.Embed(title=f"🃏 {game.kind}", color=colors[game.phase])
@@ -3677,6 +4384,43 @@ class CardsCog(commands.Cog):
                     ),
                     inline=False,
                 )
+            elif isinstance(game, UnoGame):
+                settings = [game.mode_name, f"UNO／Challenge 罰抽 {game.penalty} 張"]
+                settings.append("可疊 Draw" if game.draw_stacking else "不可疊 Draw")
+                if game.draw_stacking and game.cross_stacking:
+                    settings.append("+2／+4 可跨類型疊加")
+                settings.append("抽到可立即出" if game.draw_to_play else "抽牌後直接結束回合")
+                settings.append("可 Challenge +4" if game.challenge_enabled else "不提供 Challenge")
+                if game.mode == "party":
+                    settings.append("固定：7-0／Shuffle Hands／勝者懲罰")
+                embed.add_field(name="本局設定", value="｜".join(settings), inline=False)
+        elif isinstance(game, UnoGame):
+            embed.add_field(name="模式", value=game.mode_name, inline=False)
+            if game.phase is Phase.PLAYING:
+                color = COLOR_NAMES.get(game.current_color or "", "等待第一位玩家選色")
+                top = game.top_card.label if game.top_card is not None else "尚無"
+                embed.description = (
+                    f"目前顏色：**{color}**\n"
+                    f"輪到 **{game.player_name(game.current_player_id)}**"
+                )
+                embed.add_field(name="頂牌", value=top, inline=False)
+                if game.pending_draw_count:
+                    embed.add_field(
+                        name="待處理罰抽",
+                        value=f"{game.pending_draw_count} 張（{SYMBOL_NAMES.get(game.pending_draw_type or '', game.pending_draw_type)}）",
+                        inline=False,
+                    )
+                if game.uno_candidate_id is not None:
+                    status = "已喊 UNO" if game.uno_declared else "尚未喊 UNO，可抓漏喊"
+                    embed.add_field(
+                        name="UNO 狀態",
+                        value=f"{game.player_name(game.uno_candidate_id)}：{status}",
+                        inline=False,
+                    )
+            elif game.winner_id is not None:
+                embed.description = f"**{game.player_name(game.winner_id)}** 出完手牌，獲勝！"
+                if game.loser_id is not None:
+                    embed.description += f"\n剩餘手牌最多：**{game.player_name(game.loser_id)}**"
         elif isinstance(game, BigTwoGame):
             if game.phase is Phase.PLAYING:
                 embed.description = f"輪到 **{game.player_name(game.current_player_id)}**"
@@ -3779,7 +4523,8 @@ class CardsCog(commands.Cog):
 
         if game.log:
             embed.add_field(name="最近動作", value="\n".join(game.log[-4:]), inline=False)
-        embed.set_footer(text="手牌只會透過私人訊息顯示 • /card poker table 查看狀態")
+        table_command = "/card uno table" if isinstance(game, UnoGame) else "/card poker table"
+        embed.set_footer(text=f"手牌只會透過私人訊息顯示 • {table_command} 查看狀態")
         return embed
 
     async def _ack_and_refresh(
@@ -3845,6 +4590,26 @@ class CardsCog(commands.Cog):
             )
         return OldMaidGame(interaction.user.id)
 
+    @staticmethod
+    def _new_uno_game(
+        interaction: discord.Interaction,
+        mode: str,
+        draw_stacking: bool,
+        cross_stacking: bool,
+        draw_to_play: bool,
+        challenge: bool,
+        penalty: int,
+    ) -> UnoGame:
+        return UnoGame(
+            interaction.user.id,
+            mode=mode,
+            draw_stacking=draw_stacking,
+            cross_stacking=cross_stacking,
+            draw_to_play=draw_to_play,
+            challenge_enabled=challenge,
+            penalty=penalty,
+        )
+
     async def _announce_order(
         self,
         session: TableSession,
@@ -3859,6 +4624,8 @@ class CardsCog(commands.Cog):
         current_id = session.game.current_player_id
         if isinstance(session.game, BigTwoGame):
             extra = "持有 ♣3，請先出牌。"
+        elif isinstance(session.game, UnoGame):
+            extra = "請先選色。" if session.game.needs_initial_color else "請先出牌。"
         elif isinstance(session.game, NinetyNineGame):
             extra = "請先出牌。"
         elif isinstance(session.game, (CheatGame, BluffGame)):
@@ -3885,7 +4652,7 @@ class CardsCog(commands.Cog):
             return
         action = (
             "請出牌。"
-            if isinstance(session.game, (BigTwoGame, NinetyNineGame))
+            if isinstance(session.game, (BigTwoGame, NinetyNineGame, UnoGame))
             else "請蓋牌。"
             if isinstance(session.game, (CheatGame, BluffGame))
             else "請抽牌。"
@@ -3921,6 +4688,8 @@ class CardsCog(commands.Cog):
     ) -> None:
         await self._unpin_order(session)
         channel_id = session.message.channel.id if session.message is not None else session.thread_id
+        if isinstance(session.game, UnoGame) and session.game.mode == "party" and channel_id is not None:
+            self.session_store.clear_active_uno_punishments(channel_id)
         if channel_id is not None:
             self._persist_table(channel_id)
         if channel is None:
@@ -3940,6 +4709,13 @@ class CardsCog(commands.Cog):
                     f"勝利：{'、'.join(winners)}\n"
                     f"落敗：<@{game.loser_id}>（持有鬼牌）"
                 )
+        elif isinstance(game, UnoGame):
+            winner = f"<@{game.winner_id}>" if game.winner_id is not None else "未產生"
+            text = f"**UNO {game.mode_name}結束**\n勝利：{winner}"
+            if game.loser_id is not None:
+                text += f"\n剩餘手牌最多：<@{game.loser_id}>"
+                if game.mode == "party":
+                    text += "\nParty 勝者懲罰的唯一對象已確定。"
         elif isinstance(game, BluffGame):
             winner = f"<@{game.winner_id}>" if game.winner_id is not None else "未產生"
             loser = f"<@{game.loser_id}>" if game.loser_id is not None else "未產生"
@@ -3984,13 +4760,18 @@ class CardsCog(commands.Cog):
 class CardPartyBot(commands.Bot):
     INTRODUCTION = (
         "嗨！我是 Oreno Tong，我目前在線上。\n"
-        "使用 `/card poker` 可以快速建立撲克牌局，`/card werewolf` 可以建立狼人殺，"
+        "使用 `/card poker` 可以快速建立撲克牌局，`/card uno` 可以建立 UNO，"
+        "`/card werewolf` 可以建立狼人殺，"
         "`/card tarot` 可以建立塔羅牌局，"
         "`/card story` 可以抽故事靈感，`/card oracle` 可以抽 Emoji 神諭。"
     )
 
     def __init__(self) -> None:
-        super().__init__(command_prefix=commands.when_mentioned, intents=discord.Intents.default())
+        intents = discord.Intents.default()
+        intents.message_content = os.getenv("ENABLE_MESSAGE_CONTENT", "0").lower() in {
+            "1", "true", "yes", "on",
+        }
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
         self.session_store = SessionStore()
         self._cleaned_guild_ids: set[int] = set()
         self.interaction_server: InteractionServer | None = None
@@ -4030,6 +4811,8 @@ class CardPartyBot(commands.Bot):
 
     async def on_message(self, message: discord.Message) -> None:
         cog = self.get_cog("CardsCog")
+        if isinstance(cog, CardsCog) and await cog.proxy_uno_punishment(message):
+            return
         if isinstance(cog, CardsCog) and isinstance(message.channel, discord.Thread):
             session = cog.werewolf_sessions.get(message.channel.id)
             if (
