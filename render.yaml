@@ -20,5 +20,7 @@ services:
         sync: false
       - key: ENABLE_HTTP_INTERACTIONS
         value: "1"
+      - key: ENABLE_MESSAGE_CONTENT
+        value: "0"
       - key: CARD_BOT_DB_PATH
         value: /data/card_bot.sqlite3

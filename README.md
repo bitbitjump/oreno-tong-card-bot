@@ -6,6 +6,7 @@
 - **抽鬼牌**：2～8 人，自動消對，只顯示其他玩家的牌數與可抽位置。
 - **99**：一般或 Party 模式，可自訂起手牌、中央起始點數及是否加入鬼牌。
 - **吹牛**：自由宣告與指定點數模式，支援鬼牌、質疑、失敗額度、俄羅斯輪盤與雙鬼事件。
+- **UNO**：一般、Jump-In、連出與 Party；支援疊加、選色、Challenge、喊 UNO、7-0 與 Shuffle Hands。
 - **狼人殺**：基本／森林模式、常見人數模板、私人角色空間、日夜流程、遺言、獵人與放逐投票。
 - **塔羅**：完整 78 張 RWS 牌義、正逆位、Major-only 與六種牌陣。
 - **故事卡**：四種內建靈感組合、自訂抽法與伺服器專屬牌庫。
@@ -47,10 +48,10 @@
 1. 前往 [Discord Developer Portal](https://discord.com/developers/applications)，建立一個 Application。
 2. 在 **Bot** 頁面建立 Bot，複製 Token。Token 等同密碼，請勿貼到聊天、提交到 Git，或分享給朋友。
 3. 在 **Installation** 設定伺服器安裝，加入 `bot` 與 `applications.commands` scopes。
-4. Bot 權限至少選擇：View Channels、Send Messages、Embed Links、Read Message History、Create Public Threads、Create Private Threads、Send Messages in Threads、Pin Messages、Manage Threads。
+4. Bot 權限至少選擇：View Channels、Send Messages、Embed Links、Read Message History、Create Public Threads、Create Private Threads、Send Messages in Threads、Pin Messages、Manage Threads、Manage Messages；若要使用 UNO Party 文字代理，再加入 Manage Webhooks。
 5. 用安裝連結把 Bot 邀請到你的 Discord 伺服器。
 
-本 Bot 全部使用斜線指令和按鈕，不需要開啟 Message Content Intent。
+一般遊戲全部使用斜線指令和按鈕，不需要 Message Content Intent。只有 UNO Party 的 Prefix／Suffix 文字懲罰代理需要選擇性開啟此 Intent；未開啟時牌局仍可正常進行。
 
 ## 2. 安裝與啟動
 
@@ -97,7 +98,7 @@ Bot 啟動後會先註冊全域 `/card` 指令，並立即同步到已加入的�
 - Bot 會私下傳送一條 10 分鐘內有效、只能儲存一次的管理連結。
 - 喚醒頁也可用 Discord 登入，以 `identify guilds` 權限一次管理自己有「管理伺服器」權限、且已邀請機器人的多個伺服器。
 - 網站登入需在部署環境設定 `DISCORD_CLIENT_ID`、`DISCORD_CLIENT_SECRET` 與 `DISCORD_OAUTH_REDIRECT_URI`；Client Secret 絕不可提交到 Git。
-- 管理頁可分別開關大老二、抽鬼牌、99、吹牛、塔羅、故事卡與 Emoji 神諭；各伺服器的選擇互不影響。
+- 管理頁可分別開關大老二、抽鬼牌、99、吹牛、UNO、塔羅、故事卡與 Emoji 神諭；各伺服器的選擇互不影響。
 - 所有現有遊戲預設開啟；各伺服器可分別關閉狼人殺或其他不想使用的模組。
 - 關閉模組只會阻止建立新的遊戲，不會強制中斷已經開始的牌局。
 - 公開喚醒頁不會顯示管理連結；知道喚醒網址的人可以幫忙叫醒 Bot，但無法因此更改伺服器設定。
@@ -138,6 +139,15 @@ Bot 啟動後會先註冊全域 `/card` 指令，並立即同步到已加入的�
 - 「自由宣告」：使用完整 54 張牌，每手可蓋 1～4 張並用 `A*2 4*1` 形式自由宣告；開局整理真正四條，收牌後再自動整理。
 - 「指定點數」：只用 A／J／Q／K 與雙鬼，Bot 每局隨機指定唯一宣告點數。
 - 只有下一位玩家能接受或質疑上一手；實際蓋牌與鬼牌會在質疑時公開結算。
+
+### UNO
+
+- 新手入口：`/card uno create` 或 `/card uno create-thread`，從選單選一般、Jump-In、連出或 Party。
+- 直接入口：`/card uno_normal create`、`/card uno_jump_in create`、`/card uno_combo create`、`/card uno_party create`。
+- 2～10 人、每人 7 張、隨機順序；第一位出完手牌者立即獲勝，不使用 500 分制。
+- 以按鈕／選單操作出牌、抽牌、選色、喊 UNO、抓漏喊與 Wild +4 Challenge。
+- Party 固定包含 7 指定交換、0 依方向輪轉、Wild Shuffle Hands，以及剩餘手牌最多者作為唯一懲罰對象。
+- 牌局、Challenge、待抽張數與 UNO 狀態會保存；Bot 重啟後可接續。
 
 ## 狼人殺
 
