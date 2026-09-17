@@ -4,6 +4,7 @@ import unittest
 from card_party_bot.cards import Card
 from card_party_bot.games import (
     BigTwoGame,
+    CheatGame,
     GameError,
     NinetyNineGame,
     OldMaidGame,
@@ -155,6 +156,37 @@ class OldMaidRulesTest(unittest.TestCase):
         with self.assertRaisesRegex(GameError, "失效"):
             game.draw(1, 2, 0, 7)
 
+    def test_picker_shuffles_every_time_and_invalidates_older_menu(self) -> None:
+        class ReverseShuffle:
+            calls = 0
+
+            @classmethod
+            def shuffle(cls, items) -> None:
+                cls.calls += 1
+                items.reverse()
+
+        game = OldMaidGame(1, rng=ReverseShuffle())
+        game.players = [Player(1, "甲"), Player(2, "乙")]
+        game.hands = {1: cards("3C"), 2: cards("4C 5D")}
+        game.phase = Phase.PLAYING
+        game.turn_index = 0
+        game.turn_token = 4
+        target_id, count, token = game.prepare_draw(1)
+        self.assertEqual((target_id, count, token), (2, 2, 5))
+        self.assertEqual(game.hands[2], cards("5D 4C"))
+        self.assertEqual(ReverseShuffle.calls, 1)
+        with self.assertRaisesRegex(GameError, "失效"):
+            game.draw(1, 2, 0, 4)
+
+    def test_joker_holder_is_immediately_marked_loser(self) -> None:
+        game = OldMaidGame(1)
+        game.players = [Player(1, "甲"), Player(2, "乙")]
+        game.hands = {1: [Card(17, "X")], 2: []}
+        game.phase = Phase.PLAYING
+        self.assertTrue(game.finish_if_complete())
+        self.assertIs(game.phase, Phase.FINISHED)
+        self.assertEqual(game.loser_id, 1)
+
     def test_complete_games_always_end_with_one_loser(self) -> None:
         for seed in range(50):
             game = OldMaidGame(1, rng=random.Random(seed))
@@ -174,6 +206,52 @@ class OldMaidRulesTest(unittest.TestCase):
             self.assertIsNotNone(game.loser_id)
             self.assertEqual(len(game.hands[game.loser_id]), 1)
             self.assertEqual(game.hands[game.loser_id][0], Card(17, "X"))
+
+
+class CheatRulesTest(unittest.TestCase):
+    def make_game(self, mode: str = "same") -> CheatGame:
+        game = CheatGame(1, mode=mode, rng=random.Random(1))
+        game.players = [Player(1, "甲"), Player(2, "乙"), Player(3, "丙")]
+        game.hands = {
+            1: cards("3C 4C"),
+            2: cards("3D 5D"),
+            3: cards("6H 7H"),
+        }
+        game.phase = Phase.PLAYING
+        game.turn_index = 0
+        game.claim_rank = None if mode == "same" else 14
+        return game
+
+    def test_same_rank_mode_keeps_claim_until_new_round(self) -> None:
+        game = self.make_game()
+        game.play(1, ["3C"], claim_rank=3)
+        self.assertEqual(game.claim_rank, 3)
+        game.continue_without_challenge(2)
+        game.play(2, ["5D"])
+        self.assertEqual(game.claim_rank, 3)
+
+    def test_challenge_catches_lie_and_claimant_takes_pile(self) -> None:
+        game = self.make_game()
+        game.play(1, ["4C"], claim_rank=3)
+        _, truthful, revealed = game.challenge(2)
+        self.assertFalse(truthful)
+        self.assertEqual(revealed, cards("4C"))
+        self.assertIn(Card(4, "C"), game.hands[1])
+        self.assertEqual(game.current_player_id, 2)
+
+    def test_truthful_final_play_wins_after_no_challenge(self) -> None:
+        game = self.make_game("sequence")
+        game.hands[1] = cards("AC")
+        game.play(1, ["14C"])
+        game.continue_without_challenge(2)
+        self.assertIs(game.phase, Phase.FINISHED)
+        self.assertEqual(game.winner_id, 1)
+
+    def test_sequence_advances_from_ace_to_two(self) -> None:
+        game = self.make_game("sequence")
+        game.play(1, ["3C"])
+        game.continue_without_challenge(2)
+        self.assertEqual(game.claim_rank, 2)
 
 
 class NinetyNineRulesTest(unittest.TestCase):

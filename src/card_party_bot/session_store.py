@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 from typing import Any
 
 from .cards import Card
+from .bluff import BluffGame
 from .games import (
     BigTwoGame,
     CardGame,
+    CheatGame,
     NinetyNineGame,
     OldMaidGame,
     Phase,
@@ -20,6 +24,7 @@ from .games import (
     classify_big_two,
 )
 from .tarot import DrawnTarot, SpreadPosition, TAROT_CARDS, TarotSession, TarotSpread
+from .werewolf import Role, WerewolfGame, WerewolfPhase, WerewolfRules
 
 
 def default_database_path() -> Path:
@@ -83,6 +88,20 @@ def serialize_game(game: CardGame) -> tuple[str, dict[str, Any]]:
             "loser_id": game.loser_id,
             "discarded_pairs": game.discarded_pairs,
         }
+    if isinstance(game, CheatGame):
+        return "cheat_same" if game.mode == "same" else "cheat_sequence", {
+            **common,
+            "mode": game.mode,
+            "pile": _cards(game.pile),
+            "last_play_cards": _cards(game.last_play_cards),
+            "claim_rank": game.claim_rank,
+            "last_claimant_id": game.last_claimant_id,
+            "awaiting_challenge": game.awaiting_challenge,
+            "passed_ids": list(game.passed_ids),
+            "pending_winner_id": game.pending_winner_id,
+            "winner_id": game.winner_id,
+            "turn_token": game.turn_token,
+        }
     if isinstance(game, NinetyNineGame):
         return "ninety_nine_party" if game.party_mode else "ninety_nine", {
             **common,
@@ -98,6 +117,34 @@ def serialize_game(game: CardGame) -> tuple[str, dict[str, Any]]:
             "eliminated_ids": list(game.eliminated_ids),
             "winner_id": game.winner_id,
         }
+    if isinstance(game, BluffGame):
+        return f"bluff_{game.mode}", {
+            **common,
+            "mode": game.mode,
+            "russian_roulette": game.russian_roulette,
+            "text_punishment": game.text_punishment,
+            "failure_limit": game.failure_limit,
+            "pile": _cards(game.pile),
+            "discard_pile": _cards(game.discard_pile),
+            "last_play_cards": _cards(game.last_play_cards),
+            "last_claim": {str(rank): count for rank, count in game.last_claim.items()},
+            "last_claimant_id": game.last_claimant_id,
+            "awaiting_challenge": game.awaiting_challenge,
+            "pending_winner_id": game.pending_winner_id,
+            "winner_id": game.winner_id,
+            "loser_id": game.loser_id,
+            "eliminated_ids": list(game.eliminated_ids),
+            "failure_chances": {str(uid): value for uid, value in game.failure_chances.items()},
+            "fixed_rank": game.fixed_rank,
+            "organized": game.organized,
+            "responsibility_id": game.responsibility_id,
+            "roulette_queue": list(game.roulette_queue),
+            "roulette_deaths": list(game.roulette_deaths),
+            "armed": game.armed,
+            "pending_truthful": game.pending_truthful,
+            "pending_double_joker": game.pending_double_joker,
+            "turn_token": game.turn_token,
+        }
     raise TypeError(f"Unsupported game: {type(game)!r}")
 
 
@@ -108,6 +155,11 @@ def deserialize_game(game_type: str, state: dict[str, Any]) -> CardGame:
         )
     elif game_type == "old_maid":
         game = OldMaidGame(int(state["host_id"]))
+    elif game_type in {"cheat_same", "cheat_sequence"}:
+        game = CheatGame(
+            int(state["host_id"]),
+            mode=str(state.get("mode", "same" if game_type == "cheat_same" else "sequence")),
+        )
     elif game_type in {"ninety_nine", "ninety_nine_party"}:
         game = NinetyNineGame(
             int(state["host_id"]),
@@ -115,6 +167,14 @@ def deserialize_game(game_type: str, state: dict[str, Any]) -> CardGame:
             starting_total=int(state["starting_total"]),
             include_jokers=bool(state["include_jokers"]),
             party_mode=bool(state.get("party_mode", game_type == "ninety_nine_party")),
+        )
+    elif game_type in {"bluff_free", "bluff_fixed"}:
+        game = BluffGame(
+            int(state["host_id"]),
+            mode=str(state.get("mode", game_type.removeprefix("bluff_"))),
+            russian_roulette=bool(state.get("russian_roulette", False)),
+            text_punishment=bool(state.get("text_punishment", False)),
+            failure_limit=int(state.get("failure_limit", 3)),
         )
     else:
         raise ValueError(f"Unknown game type: {game_type}")
@@ -140,7 +200,17 @@ def deserialize_game(game_type: str, state: dict[str, Any]) -> CardGame:
         game.turn_token = int(state["turn_token"])
         game.loser_id = state["loser_id"]
         game.discarded_pairs = int(state["discarded_pairs"])
-    else:
+    elif isinstance(game, CheatGame):
+        game.pile = _parse_cards(state["pile"])
+        game.last_play_cards = _parse_cards(state["last_play_cards"])
+        game.claim_rank = state["claim_rank"]
+        game.last_claimant_id = state["last_claimant_id"]
+        game.awaiting_challenge = bool(state["awaiting_challenge"])
+        game.passed_ids = {int(item) for item in state["passed_ids"]}
+        game.pending_winner_id = state["pending_winner_id"]
+        game.winner_id = state["winner_id"]
+        game.turn_token = int(state["turn_token"])
+    elif isinstance(game, NinetyNineGame):
         assert isinstance(game, NinetyNineGame)
         game.direction = int(state["direction"])
         game.total = int(state["total"])
@@ -149,6 +219,108 @@ def deserialize_game(game_type: str, state: dict[str, Any]) -> CardGame:
         game.top_card = _parse_card(state["top_card"]) if state["top_card"] else None
         game.eliminated_ids = [int(item) for item in state["eliminated_ids"]]
         game.winner_id = state["winner_id"]
+    else:
+        assert isinstance(game, BluffGame)
+        game.pile = _parse_cards(state["pile"])
+        game.discard_pile = _parse_cards(state.get("discard_pile", []))
+        game.last_play_cards = _parse_cards(state["last_play_cards"])
+        game.last_claim = {int(rank): int(count) for rank, count in state["last_claim"].items()}
+        game.last_claimant_id = state["last_claimant_id"]
+        game.awaiting_challenge = bool(state["awaiting_challenge"])
+        game.pending_winner_id = state["pending_winner_id"]
+        game.winner_id = state["winner_id"]
+        game.loser_id = state["loser_id"]
+        game.eliminated_ids = [int(item) for item in state["eliminated_ids"]]
+        game.failure_chances = {
+            int(uid): int(value) for uid, value in state["failure_chances"].items()
+        }
+        game.fixed_rank = state["fixed_rank"]
+        game.organized = bool(state["organized"])
+        game.responsibility_id = state["responsibility_id"]
+        game.roulette_queue = [int(item) for item in state["roulette_queue"]]
+        game.roulette_deaths = [int(item) for item in state.get("roulette_deaths", [])]
+        game.armed = bool(state["armed"])
+        game.pending_truthful = state["pending_truthful"]
+        game.pending_double_joker = bool(state["pending_double_joker"])
+        game.turn_token = int(state["turn_token"])
+    return game
+
+
+def serialize_werewolf(game: WerewolfGame) -> dict[str, Any]:
+    return {
+        "host_id": game.host_id,
+        "rules": {
+            "forest_mode": game.rules.forest_mode,
+            "wolf_tie": game.rules.wolf_tie,
+            "seer_mode": game.rules.seer_mode,
+            "last_words": game.rules.last_words,
+        },
+        "players": _players(game.players),
+        "roles": {str(uid): role.value for uid, role in game.roles.items()},
+        "alive_ids": list(game.alive_ids),
+        "phase": game.phase.value,
+        "day_number": game.day_number,
+        "wolf_votes": {str(uid): target for uid, target in game.wolf_votes.items()},
+        "wolf_revote_targets": (
+            None if game.wolf_revote_targets is None else list(game.wolf_revote_targets)
+        ),
+        "wolf_target_id": game.wolf_target_id,
+        "seer_target_id": game.seer_target_id,
+        "seer_history": [list(item) for item in game.seer_history],
+        "witch_action": game.witch_action,
+        "witch_target_id": game.witch_target_id,
+        "witch_antidote_used": game.witch_antidote_used,
+        "witch_poison_used": game.witch_poison_used,
+        "pending_deaths": list(game.pending_deaths),
+        "public_deaths": list(game.public_deaths),
+        "hunter_queue": list(game.hunter_queue),
+        "hunter_triggered": list(game.hunter_triggered),
+        "last_words_pending": list(game.last_words_pending),
+        "last_words_used": list(game.last_words_used),
+        "day_votes": {str(uid): target for uid, target in game.day_votes.items()},
+        "winner": game.winner,
+        "log": list(game.log),
+    }
+
+
+def deserialize_werewolf(state: dict[str, Any]) -> WerewolfGame:
+    raw_rules = state["rules"]
+    game = WerewolfGame(
+        int(state["host_id"]),
+        WerewolfRules(
+            forest_mode=bool(raw_rules["forest_mode"]),
+            wolf_tie=str(raw_rules["wolf_tie"]),
+            seer_mode=str(raw_rules["seer_mode"]),
+            last_words=bool(raw_rules["last_words"]),
+        ),
+    )
+    game.players = _parse_players(state["players"])
+    game.roles = {int(uid): Role(role) for uid, role in state["roles"].items()}
+    game.alive_ids = {int(uid) for uid in state["alive_ids"]}
+    game.phase = WerewolfPhase(state["phase"])
+    game.day_number = int(state["day_number"])
+    game.wolf_votes = {int(uid): int(target) for uid, target in state["wolf_votes"].items()}
+    raw_revote = state["wolf_revote_targets"]
+    game.wolf_revote_targets = None if raw_revote is None else {int(uid) for uid in raw_revote}
+    game.wolf_target_id = state["wolf_target_id"]
+    game.seer_target_id = state["seer_target_id"]
+    game.seer_history = [
+        (int(day), int(target), str(result))
+        for day, target, result in state["seer_history"]
+    ]
+    game.witch_action = state["witch_action"]
+    game.witch_target_id = state["witch_target_id"]
+    game.witch_antidote_used = bool(state["witch_antidote_used"])
+    game.witch_poison_used = bool(state["witch_poison_used"])
+    game.pending_deaths = [int(uid) for uid in state["pending_deaths"]]
+    game.public_deaths = [int(uid) for uid in state["public_deaths"]]
+    game.hunter_queue = [int(uid) for uid in state["hunter_queue"]]
+    game.hunter_triggered = {int(uid) for uid in state["hunter_triggered"]}
+    game.last_words_pending = [int(uid) for uid in state["last_words_pending"]]
+    game.last_words_used = {int(uid) for uid in state["last_words_used"]}
+    game.day_votes = {int(uid): int(target) for uid, target in state["day_votes"].items()}
+    game.winner = state["winner"]
+    game.log = [str(item) for item in state["log"]]
     return game
 
 
@@ -224,6 +396,13 @@ class StoredSession:
     last_activity_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class AdminAccess:
+    guild_id: int
+    user_id: int
+    expires_at: str
+
+
 class SessionStore:
     """Durable game state shared by restarts and future request runtimes."""
 
@@ -259,9 +438,30 @@ class SessionStore:
                 CREATE INDEX IF NOT EXISTS idx_game_sessions_guild
                 ON game_sessions(guild_id, status)
                 """
+        module_sql = """
+                CREATE TABLE IF NOT EXISTS guild_modules (
+                    guild_id BIGINT NOT NULL,
+                    module_key TEXT NOT NULL,
+                    enabled BOOLEAN NOT NULL,
+                    updated_by BIGINT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, module_key)
+                )
+                """
+        admin_sql = """
+                CREATE TABLE IF NOT EXISTS admin_links (
+                    token_hash TEXT PRIMARY KEY,
+                    guild_id BIGINT NOT NULL,
+                    user_id BIGINT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                )
+                """
         with self._connection() as connection:
             connection.execute(table_sql)
             connection.execute(index_sql)
+            connection.execute(module_sql)
+            connection.execute(admin_sql)
 
     def _sql(self, query: str) -> str:
         if self.uses_postgres:
@@ -344,6 +544,45 @@ class SessionStore:
             ready_ids=set(),
             state=serialize_tarot(reading),
             status=status,
+        )
+
+    def save_werewolf(
+        self,
+        *,
+        channel_id: int,
+        guild_id: int,
+        game: WerewolfGame,
+        parent_channel_id: int,
+        message_id: int | None,
+        private_thread_ids: dict[int, int],
+        wolf_thread_id: int | None,
+        morgue_thread_id: int | None,
+        confirming: bool,
+        ready_ids: set[int],
+    ) -> None:
+        state = serialize_werewolf(game)
+        state["_discord"] = {
+            "parent_channel_id": parent_channel_id,
+            "private_thread_ids": {
+                str(user_id): thread_id
+                for user_id, thread_id in private_thread_ids.items()
+            },
+            "wolf_thread_id": wolf_thread_id,
+            "morgue_thread_id": morgue_thread_id,
+        }
+        self._upsert(
+            channel_id=channel_id,
+            guild_id=guild_id,
+            session_type="werewolf",
+            game_type="werewolf_forest" if game.rules.forest_mode else "werewolf_basic",
+            owner_id=game.host_id,
+            thread_id=channel_id,
+            message_id=message_id,
+            order_message_id=None,
+            confirming=confirming,
+            ready_ids=ready_ids,
+            state=state,
+            status=game.phase.value,
         )
 
     def _upsert(
@@ -435,4 +674,121 @@ class SessionStore:
             connection.execute(
                 self._sql("DELETE FROM game_sessions WHERE channel_id = ?"),
                 (channel_id,),
+            )
+
+    def module_settings(
+        self, guild_id: int, defaults: dict[str, bool]
+    ) -> dict[str, bool]:
+        settings = dict(defaults)
+        with self._connection() as connection:
+            rows = connection.execute(
+                self._sql(
+                    "SELECT module_key, enabled FROM guild_modules WHERE guild_id = ?"
+                ),
+                (guild_id,),
+            ).fetchall()
+        for row in rows:
+            key = str(row["module_key"])
+            if key in settings:
+                settings[key] = bool(row["enabled"])
+        return settings
+
+    def is_module_enabled(
+        self, guild_id: int, module_key: str, *, default: bool = True
+    ) -> bool:
+        with self._connection() as connection:
+            row = connection.execute(
+                self._sql(
+                    "SELECT enabled FROM guild_modules "
+                    "WHERE guild_id = ? AND module_key = ?"
+                ),
+                (guild_id, module_key),
+            ).fetchone()
+        return default if row is None else bool(row["enabled"])
+
+    def set_module_settings(
+        self, guild_id: int, settings: dict[str, bool], *, updated_by: int
+    ) -> None:
+        now = _now()
+        with self._connection() as connection:
+            for module_key, enabled in settings.items():
+                connection.execute(
+                    self._sql("""
+                    INSERT INTO guild_modules
+                    (guild_id, module_key, enabled, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, module_key) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        updated_by = excluded.updated_by,
+                        updated_at = excluded.updated_at
+                    """),
+                    (
+                        guild_id,
+                        module_key,
+                        enabled if self.uses_postgres else int(enabled),
+                        updated_by,
+                        now,
+                    ),
+                )
+
+    @staticmethod
+    def _token_hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def create_admin_link(
+        self, guild_id: int, user_id: int, *, ttl_minutes: int = 10
+    ) -> str:
+        token = secrets.token_urlsafe(32)
+        now = datetime.now(UTC)
+        expires_at = (now + timedelta(minutes=ttl_minutes)).isoformat()
+        with self._connection() as connection:
+            connection.execute(
+                self._sql("DELETE FROM admin_links WHERE expires_at <= ?"),
+                (now.isoformat(),),
+            )
+            connection.execute(
+                self._sql("""
+                INSERT INTO admin_links
+                (token_hash, guild_id, user_id, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                """),
+                (
+                    self._token_hash(token),
+                    guild_id,
+                    user_id,
+                    now.isoformat(),
+                    expires_at,
+                ),
+            )
+        return token
+
+    def get_admin_access(self, token: str) -> AdminAccess | None:
+        token_hash = self._token_hash(token)
+        with self._connection() as connection:
+            row = connection.execute(
+                self._sql(
+                    "SELECT guild_id, user_id, expires_at FROM admin_links "
+                    "WHERE token_hash = ?"
+                ),
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            if str(row["expires_at"]) <= _now():
+                connection.execute(
+                    self._sql("DELETE FROM admin_links WHERE token_hash = ?"),
+                    (token_hash,),
+                )
+                return None
+        return AdminAccess(
+            guild_id=int(row["guild_id"]),
+            user_id=int(row["user_id"]),
+            expires_at=str(row["expires_at"]),
+        )
+
+    def consume_admin_link(self, token: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                self._sql("DELETE FROM admin_links WHERE token_hash = ?"),
+                (self._token_hash(token),),
             )

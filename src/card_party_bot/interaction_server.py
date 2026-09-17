@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import html
 import json
 from typing import Any
 
 from aiohttp import web
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
+
+from .guild_modules import GAME_MODULES, default_module_settings
 
 
 class InteractionServer:
@@ -25,6 +28,8 @@ class InteractionServer:
         app = web.Application(client_max_size=2 * 1024 * 1024)
         app.router.add_get("/", self.wake_page)
         app.router.add_get("/healthz", self.health)
+        app.router.add_get("/manage/{token}", self.manage_modules)
+        app.router.add_post("/manage/{token}", self.save_modules)
         app.router.add_post("/interactions", self.interactions)
         return app
 
@@ -58,7 +63,7 @@ class InteractionServer:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>撲克台喚醒器</title>
+  <title>卡牌活動機器人喚醒器</title>
   <style>
     :root { color-scheme: dark; font-family: system-ui, sans-serif; }
     body { margin: 0; min-height: 100vh; display: grid; place-items: center;
@@ -70,14 +75,20 @@ class InteractionServer:
     #state { padding: 1rem; border-radius: .7rem; background: #30333c; }
     .ready { color: #78e08f; }
     .waiting { color: #ffd36a; }
-    small { color: #b8bbc6; line-height: 1.6; }
+    small, .help { color: #b8bbc6; line-height: 1.6; }
+    .help { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid #3a3d46; }
+    code { color: #fff; background: #30333c; padding: .15rem .35rem; border-radius: .3rem; }
   </style>
 </head>
 <body>
   <main>
-    <h1>撲克台喚醒器</h1>
+    <h1>卡牌活動機器人喚醒器</h1>
     <p id="state" class="waiting">正在叫醒機器人，請稍候……</p>
     <small>看到「已上線」後就能回到 Discord 使用指令。免費主機閒置後會再次休眠，下次再開這個網址即可。</small>
+    <p class="help"><strong>伺服器遊戲模組</strong><br>
+      請由具備「管理伺服器」權限的人，在要設定的 Discord 伺服器輸入
+      <code>/card settings</code>。機器人會私下提供一條 10 分鐘內有效、只能儲存一次的管理連結。
+    </p>
   </main>
   <script>
     const state = document.querySelector('#state');
@@ -102,6 +113,109 @@ class InteractionServer:
 </body>
 </html>""",
         )
+
+    def _admin_access(self, token: str):
+        store = getattr(self.bot, "session_store", None)
+        if store is None:
+            return None
+        return store.get_admin_access(token)
+
+    @staticmethod
+    def _private_html(text: str, *, status: int = 200) -> web.Response:
+        response = web.Response(text=text, content_type="text/html", charset="utf-8", status=status)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; "
+            "form-action 'self'; frame-ancestors 'none'"
+        )
+        return response
+
+    async def manage_modules(self, request: web.Request) -> web.Response:
+        token = request.match_info["token"]
+        access = self._admin_access(token)
+        if access is None:
+            return self._private_html(
+                self._message_page("連結已失效", "請回 Discord 重新使用 /card settings。"),
+                status=404,
+            )
+
+        guild = self.bot.get_guild(access.guild_id)
+        guild_name = html.escape(guild.name if guild is not None else str(access.guild_id))
+        settings = self.bot.session_store.module_settings(
+            access.guild_id, default_module_settings()
+        )
+        rows: list[str] = []
+        for module in GAME_MODULES:
+            checked = " checked" if settings[module.key] else ""
+            disabled = " disabled" if not module.available else ""
+            badge = '<span class="soon">尚未實作</span>' if not module.available else ""
+            rows.append(
+                '<label class="module">'
+                f'<input type="checkbox" name="module_{html.escape(module.key)}"'
+                f'{checked}{disabled}>'
+                '<span><strong>'
+                f'{html.escape(module.name)}</strong>{badge}<small>{html.escape(module.description)}</small>'
+                '</span></label>'
+            )
+
+        safe_token = html.escape(token, quote=True)
+        return self._private_html(
+            f"""<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{guild_name}｜遊戲模組</title>
+<style>
+:root{{color-scheme:dark;font-family:system-ui,sans-serif}}body{{margin:0;background:#17181c;color:#f5f5f5}}
+main{{width:min(42rem,calc(100% - 2rem));margin:2rem auto;padding:1.5rem;box-sizing:border-box;
+background:#23252b;border:1px solid #34363f;border-radius:1rem}}h1{{font-size:1.5rem;margin:.2rem 0}}
+.hint{{color:#b8bbc6;line-height:1.6}}.module{{display:flex;gap:.8rem;align-items:flex-start;padding:1rem;
+margin:.7rem 0;background:#30333c;border-radius:.7rem;cursor:pointer}}.module input{{margin-top:.25rem;transform:scale(1.35)}}
+.module span{{display:block}}.module small{{display:block;color:#b8bbc6;margin-top:.25rem;line-height:1.45}}
+.soon{{font-size:.75rem;color:#ffd36a;margin-left:.5rem}}button{{width:100%;padding:.9rem;border:0;border-radius:.65rem;
+background:#5865f2;color:white;font-weight:700;font-size:1rem;cursor:pointer}}button:hover{{background:#4752c4}}
+</style></head><body><main><h1>{guild_name}</h1>
+<p class="hint">選擇這個伺服器允許建立的遊戲。關閉模組不會強制中斷已經開始的牌局。</p>
+<form method="post" action="/manage/{safe_token}">{''.join(rows)}
+<button type="submit">儲存這個伺服器的設定</button></form>
+<p class="hint">此私人連結只能儲存一次，且會在 10 分鐘後失效。</p>
+</main></body></html>"""
+        )
+
+    async def save_modules(self, request: web.Request) -> web.Response:
+        token = request.match_info["token"]
+        access = self._admin_access(token)
+        if access is None:
+            return self._private_html(
+                self._message_page("無法儲存", "這條連結已使用或已過期。"),
+                status=404,
+            )
+        form = await request.post()
+        settings = {
+            module.key: f"module_{module.key}" in form
+            for module in GAME_MODULES
+            if module.available
+        }
+        self.bot.session_store.set_module_settings(
+            access.guild_id, settings, updated_by=access.user_id
+        )
+        self.bot.session_store.consume_admin_link(token)
+        guild = self.bot.get_guild(access.guild_id)
+        guild_name = html.escape(guild.name if guild is not None else str(access.guild_id))
+        return self._private_html(
+            self._message_page("設定已儲存", f"{guild_name} 的遊戲模組已更新；這條連結現在已失效。")
+        )
+
+    @staticmethod
+    def _message_page(title: str, message: str) -> str:
+        return f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
+<style>:root{{color-scheme:dark;font-family:system-ui,sans-serif}}body{{margin:0;min-height:100vh;
+display:grid;place-items:center;background:#17181c;color:#f5f5f5}}main{{width:min(34rem,calc(100% - 2rem));
+padding:2rem;background:#23252b;border:1px solid #34363f;border-radius:1rem}}p{{color:#c7cad4;line-height:1.6}}
+a{{color:#9da5ff}}</style></head><body><main><h1>{title}</h1><p>{message}</p>
+<a href="/">回到喚醒頁</a></main></body></html>"""
 
     async def interactions(self, request: web.Request) -> web.Response:
         signature = request.headers.get("X-Signature-Ed25519", "")

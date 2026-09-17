@@ -13,7 +13,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from .cards import cards_text
+from .bluff import BluffGame, claim_text
+from .cards import RANK_TEXT, cards_text
 from .content_cards import (
     ORACLE_CATEGORY_NAMES,
     STORY_CATEGORY_NAMES,
@@ -23,10 +24,26 @@ from .content_cards import (
     draw_story_cards,
 )
 from .content_store import CardContentStore, OracleRecord
-from .games import BigTwoGame, CardGame, GameError, NinetyNineGame, OldMaidGame, Phase
+from .games import (
+    CHEAT_SEQUENCE,
+    BigTwoGame,
+    CardGame,
+    CheatGame,
+    GameError,
+    NinetyNineGame,
+    OldMaidGame,
+    Phase,
+)
+from .guild_modules import MODULE_BY_KEY
 from .interaction_server import InteractionServer
-from .session_store import SessionStore, deserialize_game, deserialize_tarot
+from .session_store import (
+    SessionStore,
+    deserialize_game,
+    deserialize_tarot,
+    deserialize_werewolf,
+)
 from .tarot import SpreadPosition, TAROT_SPREADS, TarotSession, TarotSpread
+from .werewolf import ROLE_NAMES, Role, WerewolfGame, WerewolfPhase, WerewolfRules
 
 
 SOURCE_CHOICES = [
@@ -46,12 +63,16 @@ LOCATION_CHOICES = [
     app_commands.Choice(name="目前頻道", value="channel"),
     app_commands.Choice(name="自動開討論串", value="thread"),
 ]
+TAROT_LOCATION_CHOICES = [
+    app_commands.Choice(name="目前頻道", value="channel"),
+    app_commands.Choice(name="私人討論串", value="private_thread"),
+]
 CUSTOM_EMOJI_RE = re.compile(r"^<(a?):([A-Za-z0-9_]+):(\d+)>$")
 
 
 @dataclass(slots=True)
 class TableSession:
-    game: CardGame
+    game: CardGame | BluffGame
     guild_id: int = 0
     message: discord.Message | discord.PartialMessage | None = None
     message_id: int | None = None
@@ -70,6 +91,22 @@ class TarotTableSession:
     message: discord.Message | discord.PartialMessage | None = None
     message_id: int | None = None
     thread_id: int | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass(slots=True)
+class WerewolfTableSession:
+    game: WerewolfGame
+    guild_id: int
+    parent_channel_id: int
+    main_thread_id: int
+    message: discord.Message | discord.PartialMessage | None = None
+    message_id: int | None = None
+    private_thread_ids: dict[int, int] = field(default_factory=dict)
+    wolf_thread_id: int | None = None
+    morgue_thread_id: int | None = None
+    confirming: bool = False
+    ready_ids: set[int] = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -276,6 +313,190 @@ class OldMaidDrawView(discord.ui.View):
         )
 
 
+class CheatCardSelect(discord.ui.Select):
+    def __init__(
+        self, owner: "CheatPlayView", group: int, options: list[discord.SelectOption]
+    ) -> None:
+        self.owner = owner
+        self.group = group
+        super().__init__(
+            placeholder="選擇要蓋下的牌（最多 4 張）",
+            min_values=0,
+            max_values=min(4, len(options)),
+            options=options,
+            row=group,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner.user_id:
+            await interaction.response.send_message("這不是你的手牌選單。", ephemeral=True)
+            return
+        self.owner.selected[self.group] = set(self.values)
+        await interaction.response.defer()
+
+
+class CheatRankSelect(discord.ui.Select):
+    def __init__(self, owner: "CheatPlayView") -> None:
+        self.owner = owner
+        super().__init__(
+            placeholder="選擇這回合要宣告的點數",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label=RANK_TEXT[rank], value=str(rank))
+                for rank in CHEAT_SEQUENCE
+            ],
+            row=2,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner.user_id:
+            await interaction.response.send_message("這不是你的宣告選單。", ephemeral=True)
+            return
+        self.owner.claim_rank = int(self.values[0])
+        await interaction.response.defer()
+
+
+class CheatSubmitButton(discord.ui.Button):
+    def __init__(self, owner: "CheatPlayView", row: int) -> None:
+        self.owner = owner
+        super().__init__(label="確認蓋牌", style=discord.ButtonStyle.success, row=row)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner.user_id:
+            await interaction.response.send_message("這不是你的手牌選單。", ephemeral=True)
+            return
+        selected = [code for group in sorted(self.owner.selected) for code in self.owner.selected[group]]
+        await self.owner.cog.submit_cheat_play(
+            interaction, self.owner.channel_id, selected, self.owner.claim_rank
+        )
+
+
+class CheatPlayView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=90)
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.selected: dict[int, set[str]] = {}
+        self.claim_rank: int | None = None
+        game = cast(CheatGame, cog.tables[channel_id].game)
+        hand = game.hand(user_id)
+        chunks = [hand[index:index + 25] for index in range(0, len(hand), 25)]
+        for group, chunk in enumerate(chunks):
+            options = [discord.SelectOption(label=card.label, value=card.code) for card in chunk]
+            self.add_item(CheatCardSelect(self, group, options))
+            self.selected[group] = set()
+        needs_rank = game.mode == "same" and game.claim_rank is None
+        if needs_rank:
+            self.add_item(CheatRankSelect(self))
+        self.add_item(CheatSubmitButton(self, 3 if needs_rank else 2))
+
+
+class BluffDeclarationModal(discord.ui.Modal, title="自由宣告"):
+    declaration = discord.ui.TextInput(
+        label="宣告內容",
+        placeholder="例如：A*2 4*1",
+        min_length=3,
+        max_length=40,
+    )
+
+    def __init__(
+        self, cog: "CardsCog", channel_id: int, user_id: int, cards: list[str]
+    ) -> None:
+        super().__init__()
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.cards = cards
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的宣告視窗。", ephemeral=True)
+            return
+        await self.cog.submit_bluff_play(
+            interaction,
+            self.channel_id,
+            self.cards,
+            str(self.declaration.value),
+        )
+
+
+class BluffCardSelect(discord.ui.Select):
+    def __init__(
+        self, owner: "BluffPlayView", group: int, options: list[discord.SelectOption]
+    ) -> None:
+        self.owner = owner
+        self.group = group
+        super().__init__(
+            placeholder="選擇要蓋下的牌（合計最多 4 張）",
+            min_values=0,
+            max_values=min(4, len(options)),
+            options=options,
+            row=group,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner.user_id:
+            await interaction.response.send_message("這不是你的手牌選單。", ephemeral=True)
+            return
+        self.owner.selected[self.group] = list(self.values)
+        await interaction.response.defer()
+
+
+class BluffSubmitButton(discord.ui.Button):
+    def __init__(self, owner: "BluffPlayView", row: int) -> None:
+        self.owner = owner
+        super().__init__(label="確認蓋牌", style=discord.ButtonStyle.success, row=row)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner.user_id:
+            await interaction.response.send_message("這不是你的手牌選單。", ephemeral=True)
+            return
+        selected = [
+            code for group in sorted(self.owner.selected) for code in self.owner.selected[group]
+        ]
+        if not 1 <= len(selected) <= 4:
+            await interaction.response.send_message("請合計選擇 1～4 張牌。", ephemeral=True)
+            return
+        session = self.owner.cog.tables.get(self.owner.channel_id)
+        if session is None or not isinstance(session.game, BluffGame):
+            await interaction.response.send_message("牌桌已經不存在。", ephemeral=True)
+            return
+        if session.game.mode == "free":
+            await interaction.response.send_modal(
+                BluffDeclarationModal(
+                    self.owner.cog,
+                    self.owner.channel_id,
+                    self.owner.user_id,
+                    selected,
+                )
+            )
+            return
+        await self.owner.cog.submit_bluff_play(
+            interaction, self.owner.channel_id, selected, None
+        )
+
+
+class BluffPlayView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=90)
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.selected: dict[int, list[str]] = {}
+        game = cast(BluffGame, cog.tables[channel_id].game)
+        hand = game.hand(user_id)
+        chunks = [hand[index:index + 25] for index in range(0, len(hand), 25)]
+        for group, chunk in enumerate(chunks):
+            options = [
+                discord.SelectOption(label=card.label, value=card.code) for card in chunk
+            ]
+            self.add_item(BluffCardSelect(self, group, options))
+            self.selected[group] = []
+        self.add_item(BluffSubmitButton(self, min(4, len(chunks))))
+
+
 class TableView(discord.ui.View):
     def __init__(self, cog: "CardsCog", channel_id: int) -> None:
         super().__init__(timeout=None)
@@ -313,6 +534,27 @@ class TableView(discord.ui.View):
                 self._button("Pass", discord.ButtonStyle.danger, "pass", self._pass)
             elif isinstance(game, NinetyNineGame):
                 self._button("出牌", discord.ButtonStyle.success, "play", self._play)
+            elif isinstance(game, CheatGame):
+                if game.awaiting_challenge:
+                    self._button("抓吹牛", discord.ButtonStyle.danger, "challenge", self._challenge)
+                    self._button("不抓，繼續", discord.ButtonStyle.primary, "continue", self._continue)
+                else:
+                    self._button("蓋牌", discord.ButtonStyle.success, "play", self._play)
+                    if game.mode == "same" and game.claim_rank is not None:
+                        self._button("Pass", discord.ButtonStyle.secondary, "pass", self._pass)
+            elif isinstance(game, BluffGame):
+                if game.roulette_queue:
+                    if game.armed:
+                        self._button("扣下扳機", discord.ButtonStyle.danger, "trigger", self._trigger)
+                    else:
+                        self._button("上膛", discord.ButtonStyle.secondary, "arm", self._arm)
+                elif game.awaiting_challenge:
+                    self._button("質疑", discord.ButtonStyle.danger, "challenge", self._challenge)
+                    self._button("接受上一手", discord.ButtonStyle.primary, "continue", self._continue)
+                elif game.mode == "free" and not game.organized:
+                    self._button("整理牌", discord.ButtonStyle.primary, "organize", self._organize)
+                else:
+                    self._button("蓋牌", discord.ButtonStyle.success, "play", self._play)
             else:
                 self._button("抽一張", discord.ButtonStyle.primary, "draw", self._draw)
         else:
@@ -365,11 +607,42 @@ class TableView(discord.ui.View):
         session = self.cog.tables.get(self.channel_id)
         if session is not None and isinstance(session.game, NinetyNineGame):
             await self.cog.show_ninety_nine_picker(interaction, self.channel_id)
+        elif session is not None and isinstance(session.game, CheatGame):
+            await self.cog.show_cheat_picker(interaction, self.channel_id)
+        elif session is not None and isinstance(session.game, BluffGame):
+            await self.cog.show_bluff_picker(interaction, self.channel_id)
         else:
             await self.cog.show_big_two_picker(interaction, self.channel_id)
 
     async def _pass(self, interaction: discord.Interaction) -> None:
-        await self.cog.pass_big_two(interaction, self.channel_id)
+        session = self.cog.tables.get(self.channel_id)
+        if session is not None and isinstance(session.game, CheatGame):
+            await self.cog.pass_cheat(interaction, self.channel_id)
+        else:
+            await self.cog.pass_big_two(interaction, self.channel_id)
+
+    async def _challenge(self, interaction: discord.Interaction) -> None:
+        session = self.cog.tables.get(self.channel_id)
+        if session is not None and isinstance(session.game, BluffGame):
+            await self.cog.challenge_bluff(interaction, self.channel_id)
+        else:
+            await self.cog.challenge_cheat(interaction, self.channel_id)
+
+    async def _continue(self, interaction: discord.Interaction) -> None:
+        session = self.cog.tables.get(self.channel_id)
+        if session is not None and isinstance(session.game, BluffGame):
+            await self.cog.accept_bluff(interaction, self.channel_id)
+        else:
+            await self.cog.continue_cheat(interaction, self.channel_id)
+
+    async def _organize(self, interaction: discord.Interaction) -> None:
+        await self.cog.organize_bluff(interaction, self.channel_id)
+
+    async def _arm(self, interaction: discord.Interaction) -> None:
+        await self.cog.arm_bluff(interaction, self.channel_id)
+
+    async def _trigger(self, interaction: discord.Interaction) -> None:
+        await self.cog.trigger_bluff(interaction, self.channel_id)
 
     async def _draw(self, interaction: discord.Interaction) -> None:
         await self.cog.show_old_maid_picker(interaction, self.channel_id)
@@ -430,6 +703,216 @@ class TarotView(discord.ui.View):
         await self.cog.tarot_action(interaction, self.channel_id, "cancel")
 
 
+class WerewolfTargetSelect(discord.ui.Select):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        main_thread_id: int,
+        actor_id: int,
+        action: str,
+        candidates: list[int],
+    ) -> None:
+        self.cog = cog
+        self.main_thread_id = main_thread_id
+        self.actor_id = actor_id
+        self.action = action
+        game = cog.werewolf_sessions[main_thread_id].game
+        options = [
+            discord.SelectOption(label=game.player_name(user_id), value=str(user_id))
+            for user_id in candidates
+        ]
+        super().__init__(
+            placeholder="選擇玩家",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.actor_id:
+            await interaction.response.send_message("這不是你的行動選單。", ephemeral=True)
+            return
+        await self.cog.werewolf_target_action(
+            interaction,
+            self.main_thread_id,
+            self.action,
+            int(self.values[0]),
+        )
+
+
+class WerewolfTargetView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        main_thread_id: int,
+        actor_id: int,
+        action: str,
+        candidates: list[int],
+    ) -> None:
+        super().__init__(timeout=120)
+        self.add_item(
+            WerewolfTargetSelect(cog, main_thread_id, actor_id, action, candidates)
+        )
+
+
+class LastWordsModal(discord.ui.Modal, title="留下遺言"):
+    words = discord.ui.TextInput(
+        label="遺言",
+        style=discord.TextStyle.paragraph,
+        min_length=1,
+        max_length=1000,
+    )
+
+    def __init__(self, cog: "CardsCog", main_thread_id: int) -> None:
+        super().__init__()
+        self.cog = cog
+        self.main_thread_id = main_thread_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.cog.submit_werewolf_last_words(
+            interaction, self.main_thread_id, str(self.words.value)
+        )
+
+
+class WerewolfWitchView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", main_thread_id: int, user_id: int) -> None:
+        super().__init__(timeout=120)
+        self.cog = cog
+        self.main_thread_id = main_thread_id
+        self.user_id = user_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.user_id:
+            return True
+        await interaction.response.send_message("這不是你的女巫選單。", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="使用解藥", style=discord.ButtonStyle.success)
+    async def save(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self.cog.werewolf_witch_action(interaction, self.main_thread_id, "save")
+
+    @discord.ui.button(label="使用毒藥", style=discord.ButtonStyle.danger)
+    async def poison(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        session = self.cog.werewolf_sessions.get(self.main_thread_id)
+        if session is None:
+            await interaction.response.send_message("遊戲已不存在。", ephemeral=True)
+            return
+        candidates = list(session.game.alive_ids)
+        await interaction.response.edit_message(
+            content="選擇今晚要毒殺的玩家：",
+            view=WerewolfTargetView(
+                self.cog,
+                self.main_thread_id,
+                interaction.user.id,
+                "witch_poison",
+                candidates,
+            ),
+        )
+
+    @discord.ui.button(label="今晚不用藥", style=discord.ButtonStyle.secondary)
+    async def pass_turn(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self.cog.werewolf_witch_action(interaction, self.main_thread_id, "pass")
+
+
+class WerewolfRoleView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", main_thread_id: int) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.main_thread_id = main_thread_id
+        action = discord.ui.Button(
+            label="進行角色行動",
+            style=discord.ButtonStyle.primary,
+            custom_id=f"card:werewolf:{main_thread_id}:role_action",
+        )
+        action.callback = self._action
+        self.add_item(action)
+        end = discord.ui.Button(
+            label="房主結束整局",
+            style=discord.ButtonStyle.danger,
+            custom_id=f"card:werewolf:{main_thread_id}:end_game",
+        )
+        end.callback = self._end
+        self.add_item(end)
+
+    async def _action(self, interaction: discord.Interaction) -> None:
+        await self.cog.open_werewolf_role_action(interaction, self.main_thread_id)
+
+    async def _end(self, interaction: discord.Interaction) -> None:
+        await self.cog.end_werewolf(interaction, self.main_thread_id)
+
+
+class WerewolfMainView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", main_thread_id: int) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.main_thread_id = main_thread_id
+        session = cog.werewolf_sessions[main_thread_id]
+        game = session.game
+        if game.phase is WerewolfPhase.LOBBY:
+            self._button("加入", discord.ButtonStyle.success, "join", self._join)
+            self._button("離開", discord.ButtonStyle.secondary, "leave", self._leave)
+            if session.confirming:
+                self._button("確認參加", discord.ButtonStyle.primary, "confirm", self._confirm)
+            else:
+                self._button("開始確認", discord.ButtonStyle.primary, "start", self._start)
+            self._button("取消遊戲", discord.ButtonStyle.danger, "cancel", self._end)
+        elif game.phase is WerewolfPhase.LAST_WORDS:
+            self._button("留下遺言", discord.ButtonStyle.secondary, "last_words", self._last_words)
+            if game.hunter_queue:
+                self._button("獵人開槍", discord.ButtonStyle.danger, "hunter", self._hunter)
+        elif game.phase is WerewolfPhase.DAY_DISCUSSION:
+            if game.hunter_queue:
+                self._button("獵人開槍", discord.ButtonStyle.danger, "hunter", self._hunter)
+            if game.day_votes:
+                self._button("進入下一夜", discord.ButtonStyle.secondary, "next_night", self._next_night)
+            else:
+                self._button("開始放逐投票", discord.ButtonStyle.primary, "begin_vote", self._begin_vote)
+        elif game.phase is WerewolfPhase.VOTING:
+            self._button("投票", discord.ButtonStyle.primary, "vote", self._vote)
+            self._button("結束整局", discord.ButtonStyle.danger, "end", self._end)
+        if game.phase in {WerewolfPhase.LAST_WORDS, WerewolfPhase.DAY_DISCUSSION}:
+            self._button("結束整局", discord.ButtonStyle.danger, "end", self._end)
+
+    def _button(self, label: str, style: discord.ButtonStyle, action: str, callback) -> None:
+        button = discord.ui.Button(
+            label=label,
+            style=style,
+            custom_id=f"card:werewolf:{self.main_thread_id}:{action}",
+        )
+        button.callback = callback
+        self.add_item(button)
+
+    async def _join(self, interaction: discord.Interaction) -> None:
+        await self.cog.join_werewolf(interaction, self.main_thread_id)
+
+    async def _leave(self, interaction: discord.Interaction) -> None:
+        await self.cog.leave_werewolf(interaction, self.main_thread_id)
+
+    async def _start(self, interaction: discord.Interaction) -> None:
+        await self.cog.start_werewolf_confirmation(interaction, self.main_thread_id)
+
+    async def _confirm(self, interaction: discord.Interaction) -> None:
+        await self.cog.confirm_werewolf(interaction, self.main_thread_id)
+
+    async def _last_words(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(LastWordsModal(self.cog, self.main_thread_id))
+
+    async def _hunter(self, interaction: discord.Interaction) -> None:
+        await self.cog.open_werewolf_hunter_action(interaction, self.main_thread_id)
+
+    async def _begin_vote(self, interaction: discord.Interaction) -> None:
+        await self.cog.begin_werewolf_vote(interaction, self.main_thread_id)
+
+    async def _vote(self, interaction: discord.Interaction) -> None:
+        await self.cog.open_werewolf_vote(interaction, self.main_thread_id)
+
+    async def _next_night(self, interaction: discord.Interaction) -> None:
+        await self.cog.begin_werewolf_night(interaction, self.main_thread_id)
+
+    async def _end(self, interaction: discord.Interaction) -> None:
+        await self.cog.end_werewolf(interaction, self.main_thread_id)
+
+
 class CardsCog(commands.Cog):
     card = app_commands.Group(name="card", description="卡牌活動與遊戲")
     # `poker` is the newcomer-friendly launcher with a game picker. The
@@ -445,6 +928,7 @@ class CardsCog(commands.Cog):
     poker_99_party = app_commands.Group(
         name="poker_99_party", description="99 Party 模式", parent=card
     )
+    werewolf = app_commands.Group(name="werewolf", description="狼人殺", parent=card)
     tarot = app_commands.Group(name="tarot", description="塔羅快速建立", parent=card)
     tarot_rws_daily = app_commands.Group(
         name="tarot_rws_daily", description="RWS 每日一張", parent=card
@@ -470,9 +954,73 @@ class CardsCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.tables: dict[int, TableSession] = {}
+        self.closed_thread_hosts: dict[int, int] = {}
         self.tarot_sessions: dict[int, TarotTableSession] = {}
+        self.werewolf_sessions: dict[int, WerewolfTableSession] = {}
         self._content_store: CardContentStore | None = None
-        self.session_store = SessionStore()
+        shared_store = getattr(bot, "session_store", None)
+        self.session_store = shared_store if shared_store is not None else SessionStore()
+
+    @staticmethod
+    def _raw_option(data: dict, name: str) -> str | None:
+        for option in data.get("options", []):
+            if option.get("name") == name and "value" in option:
+                return str(option["value"])
+            nested = CardsCog._raw_option(option, name)
+            if nested is not None:
+                return nested
+        return None
+
+    @classmethod
+    def _module_for_interaction(cls, interaction: discord.Interaction) -> str | None:
+        command = interaction.command
+        qualified_name = command.qualified_name if command is not None else ""
+        if qualified_name.startswith("card poker_big_two"):
+            return "big_two"
+        if qualified_name.startswith("card poker_old_maid"):
+            return "old_maid"
+        if qualified_name.startswith(("card poker_99", "card poker_99_party")):
+            return "ninety_nine"
+        if qualified_name.startswith("card werewolf"):
+            return "werewolf"
+        if qualified_name.startswith("card tarot"):
+            return "tarot"
+        if qualified_name.startswith("card story"):
+            return "story"
+        if qualified_name.startswith("card oracle"):
+            return "oracle"
+        if qualified_name in {"card poker create", "card poker create-thread"}:
+            selected = cls._raw_option(interaction.data or {}, "game")
+            return {
+                "big_two": "big_two",
+                "old_maid": "old_maid",
+                "ninety_nine": "ninety_nine",
+                "ninety_nine_party": "ninety_nine",
+                "bluff_free": "cheat",
+                "bluff_fixed": "cheat",
+            }.get(selected or "")
+        return None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        module_key = self._module_for_interaction(interaction)
+        if module_key is None or interaction.guild_id is None:
+            return True
+        module = MODULE_BY_KEY[module_key]
+        if self.session_store.is_module_enabled(
+            interaction.guild_id,
+            module_key,
+            default=module.default_enabled,
+        ):
+            return True
+        message = (
+            f"本伺服器已停用「{module.name}」。具備「管理伺服器」權限的人，"
+            "可以使用 `/card settings` 重新開啟。"
+        )
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+        return False
 
     def restore_sessions(self) -> int:
         """Restore durable state and reconnect persistent component handlers."""
@@ -500,6 +1048,30 @@ class CardsCog(commands.Cog):
                     )
                     self.tarot_sessions[stored.channel_id] = session
                     self.bot.add_view(TarotView(self, stored.channel_id))
+                elif stored.session_type == "werewolf":
+                    metadata = stored.state.get("_discord", {})
+                    session = WerewolfTableSession(
+                        deserialize_werewolf(stored.state),
+                        guild_id=stored.guild_id,
+                        parent_channel_id=int(metadata["parent_channel_id"]),
+                        main_thread_id=stored.channel_id,
+                        message_id=stored.message_id,
+                        private_thread_ids={
+                            int(user_id): int(thread_id)
+                            for user_id, thread_id in metadata.get(
+                                "private_thread_ids", {}
+                            ).items()
+                        },
+                        wolf_thread_id=metadata.get("wolf_thread_id"),
+                        morgue_thread_id=metadata.get("morgue_thread_id"),
+                        confirming=stored.confirming,
+                        ready_ids=set(stored.ready_ids),
+                    )
+                    self.werewolf_sessions[stored.channel_id] = session
+                    main_view = WerewolfMainView(self, stored.channel_id)
+                    if main_view.children:
+                        self.bot.add_view(main_view)
+                    self.bot.add_view(WerewolfRoleView(self, stored.channel_id))
                 else:
                     continue
                 restored += 1
@@ -544,6 +1116,25 @@ class CardsCog(commands.Cog):
             reading=session.reading,
             thread_id=session.thread_id,
             message_id=session.message_id,
+        )
+
+    def _persist_werewolf(self, main_thread_id: int) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            return
+        if session.message is not None:
+            session.message_id = session.message.id
+        self.session_store.save_werewolf(
+            channel_id=main_thread_id,
+            guild_id=session.guild_id,
+            game=session.game,
+            parent_channel_id=session.parent_channel_id,
+            message_id=session.message_id,
+            private_thread_ids=session.private_thread_ids,
+            wolf_thread_id=session.wolf_thread_id,
+            morgue_thread_id=session.morgue_thread_id,
+            confirming=session.confirming,
+            ready_ids=session.ready_ids,
         )
 
     async def _partial_message(
@@ -641,7 +1232,7 @@ class CardsCog(commands.Cog):
             app_commands.Choice(name="凱爾特十字", value="celtic"),
             app_commands.Choice(name="自訂張數", value="custom"),
         ],
-        location=LOCATION_CHOICES,
+        location=TAROT_LOCATION_CHOICES,
     )
     @app_commands.guild_only()
     async def tarot_quick_create(
@@ -673,7 +1264,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_daily.command(name="create", description="建立 RWS 每日一張牌局")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_daily_create(
         self,
@@ -689,7 +1280,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_single.command(name="create", description="建立 RWS 單張指引牌局")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_single_create(
         self,
@@ -705,7 +1296,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_three.command(name="create", description="建立 RWS 三張牌局")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_three_create(
         self,
@@ -721,7 +1312,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_relationship.command(name="create", description="建立 RWS 六張關係牌陣")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_relationship_create(
         self,
@@ -737,7 +1328,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_celtic.command(name="create", description="建立 RWS 凱爾特十字牌陣")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_celtic_create(
         self,
@@ -753,7 +1344,7 @@ class CardsCog(commands.Cog):
         )
 
     @tarot_rws_custom.command(name="create", description="建立 RWS 自訂張數牌局")
-    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.choices(location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def tarot_custom_create(
         self,
@@ -1067,6 +1658,111 @@ class CardsCog(commands.Cog):
             f"已匯入 {imported} 張；略過 {skipped} 筆無效或非本伺服器 Emoji。", ephemeral=True
         )
 
+    @card.command(name="settings", description="取得本伺服器的遊戲模組管理連結")
+    @app_commands.guild_only()
+    async def settings_command(self, interaction: discord.Interaction) -> None:
+        member = interaction.user
+        if not isinstance(member, discord.Member) or not member.guild_permissions.manage_guild:
+            await interaction.response.send_message(
+                "只有具備「管理伺服器」權限的人可以調整遊戲模組。",
+                ephemeral=True,
+            )
+            return
+        if interaction.guild_id is None:
+            await interaction.response.send_message(
+                "請在要設定的伺服器中使用這個指令。", ephemeral=True
+            )
+            return
+        token = self.session_store.create_admin_link(
+            interaction.guild_id, interaction.user.id, ttl_minutes=10
+        )
+        base_url = (
+            os.getenv("PUBLIC_BASE_URL", "").strip()
+            or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+            or f"http://localhost:{os.getenv('PORT', '8080')}"
+        ).rstrip("/")
+        await interaction.response.send_message(
+            "這是本伺服器的私人遊戲模組管理連結：\n"
+            f"[開啟管理頁]({base_url}/manage/{token})\n"
+            "連結會在 10 分鐘後失效，而且只能儲存一次；請勿轉傳。",
+            ephemeral=True,
+            suppress_embeds=True,
+        )
+
+    @werewolf.command(name="create", description="建立狼人殺公開主討論串與私人角色討論串")
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="基本模式", value="basic"),
+            app_commands.Choice(name="森林模式（女巫＋獵人）", value="forest"),
+        ],
+        wolf_tie=[
+            app_commands.Choice(name="同票重投", value="revote"),
+            app_commands.Choice(name="同票隨機", value="random"),
+            app_commands.Choice(name="同票空刀", value="no_kill"),
+        ],
+        seer_mode=[
+            app_commands.Choice(name="顯示完整身分", value="identity"),
+            app_commands.Choice(name="只顯示平民／非平民", value="camp"),
+        ],
+    )
+    @app_commands.guild_only()
+    async def create_werewolf(
+        self,
+        interaction: discord.Interaction,
+        mode: app_commands.Choice[str],
+        wolf_tie: app_commands.Choice[str],
+        seer_mode: app_commands.Choice[str],
+        last_words: bool = True,
+    ) -> None:
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "狼人殺只能從一般伺服器文字頻道建立。", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        game = WerewolfGame(
+            interaction.user.id,
+            WerewolfRules(
+                forest_mode=mode.value == "forest",
+                wolf_tie=wolf_tie.value,
+                seer_mode=seer_mode.value,
+                last_words=last_words,
+            ),
+        )
+        game.join(interaction.user.id, display_name(interaction.user))
+        try:
+            thread = await channel.create_thread(
+                name=f"狼人殺｜{display_name(interaction.user)} 的村莊",
+                type=discord.ChannelType.public_thread,
+                auto_archive_duration=1440,
+                reason="建立狼人殺公開主討論串",
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            await interaction.followup.send(
+                "無法建立公開討論串；請給我建立與管理討論串的權限。",
+                ephemeral=True,
+            )
+            return
+        session = WerewolfTableSession(
+            game,
+            guild_id=interaction.guild_id or 0,
+            parent_channel_id=channel.id,
+            main_thread_id=thread.id,
+        )
+        self.werewolf_sessions[thread.id] = session
+        session.message = await thread.send(
+            interaction.user.mention,
+            embed=self.make_werewolf_embed(session),
+            view=WerewolfMainView(self, thread.id),
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+        session.message_id = session.message.id
+        self._persist_werewolf(thread.id)
+        await interaction.followup.send(
+            f"狼人殺村莊已建立：{thread.mention}", ephemeral=True
+        )
+
     @poker.command(name="create", description="在目前頻道建立一桌")
     @app_commands.describe(game="選擇遊戲")
     @app_commands.choices(
@@ -1075,6 +1771,8 @@ class CardsCog(commands.Cog):
             app_commands.Choice(name="抽鬼牌", value="old_maid"),
             app_commands.Choice(name="99", value="ninety_nine"),
             app_commands.Choice(name="99 Party", value="ninety_nine_party"),
+            app_commands.Choice(name="吹牛｜自由宣告", value="bluff_free"),
+            app_commands.Choice(name="吹牛｜指定點數", value="bluff_fixed"),
         ]
     )
     @app_commands.guild_only()
@@ -1085,6 +1783,9 @@ class CardsCog(commands.Cog):
         hand_size: app_commands.Range[int, 1, 10] = 5,
         starting_total: app_commands.Range[int, 0, 99] = 50,
         jokers: bool = False,
+        russian_roulette: bool = False,
+        text_punishment: bool = False,
+        failure_limit: app_commands.Range[int, 1, 10] = 3,
     ) -> None:
         channel_id = interaction.channel_id
         if channel_id is None:
@@ -1095,7 +1796,14 @@ class CardsCog(commands.Cog):
             return
 
         new_game = self._new_game(
-            interaction, game.value, hand_size, starting_total, jokers
+            interaction,
+            game.value,
+            hand_size,
+            starting_total,
+            jokers,
+            russian_roulette=russian_roulette,
+            text_punishment=text_punishment,
+            failure_limit=failure_limit,
         )
         new_game.join(interaction.user.id, display_name(interaction.user))
         session = TableSession(new_game, guild_id=interaction.guild_id or 0)
@@ -1116,6 +1824,8 @@ class CardsCog(commands.Cog):
             app_commands.Choice(name="抽鬼牌", value="old_maid"),
             app_commands.Choice(name="99", value="ninety_nine"),
             app_commands.Choice(name="99 Party", value="ninety_nine_party"),
+            app_commands.Choice(name="吹牛｜自由宣告", value="bluff_free"),
+            app_commands.Choice(name="吹牛｜指定點數", value="bluff_fixed"),
         ]
     )
     @app_commands.guild_only()
@@ -1126,6 +1836,9 @@ class CardsCog(commands.Cog):
         hand_size: app_commands.Range[int, 1, 10] = 5,
         starting_total: app_commands.Range[int, 0, 99] = 50,
         jokers: bool = False,
+        russian_roulette: bool = False,
+        text_punishment: bool = False,
+        failure_limit: app_commands.Range[int, 1, 10] = 3,
     ) -> None:
         channel = interaction.channel
         if not isinstance(channel, discord.TextChannel):
@@ -1137,7 +1850,14 @@ class CardsCog(commands.Cog):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         new_game = self._new_game(
-            interaction, game.value, hand_size, starting_total, jokers
+            interaction,
+            game.value,
+            hand_size,
+            starting_total,
+            jokers,
+            russian_roulette=russian_roulette,
+            text_punishment=text_punishment,
+            failure_limit=failure_limit,
         )
         new_game.join(interaction.user.id, display_name(interaction.user))
         try:
@@ -1250,10 +1970,10 @@ class CardsCog(commands.Cog):
     async def flip_command(self, interaction: discord.Interaction) -> None:
         await self.end_table(interaction, interaction.channel_id, delete_thread=False, flipped=True)
 
-    @poker.command(name="forget", description="遺忘它吧：中斷遊戲並刪除目前的遊戲討論串")
+    @poker.command(name="forget", description="遺忘它吧：確認沒有進行中的牌局後刪除討論串")
     @app_commands.guild_only()
     async def forget_command(self, interaction: discord.Interaction) -> None:
-        await self.end_table(interaction, interaction.channel_id, delete_thread=True, flipped=True)
+        await self.forget_thread(interaction, interaction.channel_id)
 
     @poker.command(name="close", description="由房主關閉目前牌桌")
     @app_commands.guild_only()
@@ -1368,6 +2088,65 @@ class CardsCog(commands.Cog):
     async def close_table(self, interaction: discord.Interaction, channel_id: int | None) -> None:
         await self.end_table(interaction, channel_id, delete_thread=False, flipped=False)
 
+    async def forget_thread(
+        self, interaction: discord.Interaction, channel_id: int | None
+    ) -> None:
+        channel = interaction.channel
+        if channel_id is None or not isinstance(channel, discord.Thread):
+            await self._error(interaction, "「遺忘它吧」只能在機器人自動建立的遊戲討論串內使用。")
+            return
+        session = self._session(channel_id)
+        if session is not None and (
+            session.game.phase is not Phase.FINISHED or session.confirming
+        ):
+            await self._error(
+                interaction,
+                "這個討論串還有牌局。請先讓牌局結束，或使用「掀翻牌桌」中斷，再使用「遺忘它吧」。",
+            )
+            return
+        expected_host = (
+            session.game.host_id
+            if session is not None
+            else self.closed_thread_hosts.get(channel_id)
+        )
+        member = interaction.user
+        can_manage = isinstance(member, discord.Member) and member.guild_permissions.manage_threads
+        if expected_host is not None:
+            if interaction.user.id != expected_host and not can_manage:
+                await self._error(interaction, "只有原房主或能管理討論串的人可以刪除。")
+                return
+        elif not can_manage:
+            await self._error(
+                interaction,
+                "找不到這個已結束牌局的房主資料；請讓具有「管理討論串」權限的人刪除。",
+            )
+            return
+        bot_user = self.bot.user
+        if session is None and bot_user is not None and channel.owner_id != bot_user.id:
+            await self._error(interaction, "這不是我自動建立的遊戲討論串，不會刪除。")
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        if session is not None:
+            await self._unpin_order(session)
+        try:
+            await channel.delete(reason="牌局結束後使用「遺忘它吧」")
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "我無法刪除這個討論串。請在機器人的身分組權限開啟「管理討論串」。",
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException as error:
+            await interaction.followup.send(
+                f"刪除討論串失敗（Discord 錯誤 {error.status}），請稍後再試。",
+                ephemeral=True,
+            )
+            return
+        self.tables.pop(channel_id, None)
+        self.closed_thread_hosts.pop(channel_id, None)
+        self.session_store.delete(channel_id)
+
     async def end_table(
         self,
         interaction: discord.Interaction,
@@ -1414,6 +2193,8 @@ class CardsCog(commands.Cog):
             self.session_store.delete(channel_id)
             return
 
+        if session.thread_id == channel_id:
+            self.closed_thread_hosts[channel_id] = session.game.host_id
         self.tables.pop(channel_id, None)
         self.session_store.delete(channel_id)
         await self._unpin_order(session)
@@ -1531,26 +2312,276 @@ class CardsCog(commands.Cog):
         except GameError as error:
             await self._error(interaction, str(error))
 
+    async def show_cheat_picker(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, CheatGame):
+            await self._error(interaction, "這不是吹牛牌桌。")
+            return
+        game = session.game
+        try:
+            game._require_turn(interaction.user.id)
+            hand = game.hand(interaction.user.id)
+        except GameError as error:
+            await self._error(interaction, str(error))
+            return
+        claim = (
+            "請同時選擇要宣告的點數。"
+            if game.mode == "same" and game.claim_rank is None
+            else f"這次必須宣告 **{game.claim_text}**。"
+        )
+        await interaction.response.send_message(
+            f"你的手牌：\n{cards_text(hand)}\n\n{claim}\n可以選真牌，也可以吹牛。",
+            view=CheatPlayView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def submit_cheat_play(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        values: list[str],
+        claim_rank: int | None,
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, CheatGame):
+            await self._error(interaction, "牌桌已經不存在。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.play(interaction.user.id, values, claim_rank)
+                await interaction.response.edit_message(content=message, view=None)
+                await self._refresh(session, channel_id)
+                if interaction.channel is not None:
+                    await interaction.channel.send(
+                        message,
+                        view=TableView(self, channel_id),
+                    )
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def pass_cheat(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, CheatGame):
+            await self._error(interaction, "這不是吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.pass_turn(interaction.user.id)
+                await self._ack_and_refresh(interaction, session, message)
+                await self._announce_turn(session, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def challenge_cheat(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, CheatGame):
+            await self._error(interaction, "這不是吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                message, _, _ = session.game.challenge(interaction.user.id)
+                await interaction.response.send_message(message)
+                await self._after_action(session, channel_id, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def continue_cheat(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, CheatGame):
+            await self._error(interaction, "這不是吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.continue_without_challenge(interaction.user.id)
+                await self._ack_and_refresh(interaction, session, message)
+                if session.game.phase is Phase.FINISHED:
+                    await self._finish_game(session, interaction.channel)
+                else:
+                    await self._announce_turn(session, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def show_bluff_picker(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, BluffGame):
+            await self._error(interaction, "這不是新版吹牛牌桌。")
+            return
+        game = session.game
+        try:
+            game._require_turn(interaction.user.id)
+            if game.awaiting_challenge:
+                raise GameError("請先接受或質疑上一手。")
+            if game.roulette_queue:
+                raise GameError("請先完成俄羅斯輪盤。")
+            if game.mode == "free" and not game.organized:
+                raise GameError("請先按公開牌桌上的「整理牌」。")
+            hand = game.hand(interaction.user.id)
+        except GameError as error:
+            await self._error(interaction, str(error))
+            return
+        rule = (
+            "送出後再用 `A*2 4*1` 格式輸入自由宣告。"
+            if game.mode == "free"
+            else f"本局固定宣告 **{RANK_TEXT[game.fixed_rank or 14]}**，張數會自動帶入。"
+        )
+        await interaction.response.send_message(
+            f"你的手牌：\n{cards_text(hand)}\n\n{rule}",
+            view=BluffPlayView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def submit_bluff_play(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        values: list[str],
+        declaration: str | None,
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, BluffGame):
+            await self._error(interaction, "牌桌已經不存在。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.play(interaction.user.id, values, declaration)
+                if interaction.response.is_done():
+                    await interaction.followup.send(message, ephemeral=True)
+                else:
+                    await interaction.response.edit_message(content=message, view=None)
+                await self._refresh(session, channel_id)
+                if interaction.channel is not None:
+                    await interaction.channel.send(
+                        message,
+                        view=TableView(self, channel_id),
+                    )
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def organize_bluff(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, BluffGame):
+            await self._error(interaction, "這不是新版吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                groups = session.game.organize(interaction.user.id)
+                if groups:
+                    detail = "；".join(cards_text(group) for group in groups)
+                    text = f"開局整理完成，公開棄掉：{detail}"
+                else:
+                    text = "開局整理完成，沒有可公開棄掉的四張同點數。"
+                await self._ack_and_refresh(interaction, session, text)
+                await self._announce_turn(session, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def challenge_bluff(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, BluffGame):
+            await self._error(interaction, "這不是新版吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                truthful, revealed, responsible, double_joker = session.game.challenge(
+                    interaction.user.id
+                )
+                outcome = "宣告成立" if truthful else "抓到吹牛"
+                text = f"**質疑結果：{outcome}**\n實際蓋牌：{cards_text(revealed)}"
+                if responsible is not None:
+                    text += f"\n本次負責：<@{responsible}>"
+                    if (
+                        not session.game.russian_roulette
+                        and responsible in session.game.failure_chances
+                    ):
+                        text += (
+                            f"（剩 {session.game.failure_chances[responsible]} 次失敗額度）"
+                        )
+                if double_joker:
+                    text += "\n雙鬼同時出現且宣告成立，觸發雙鬼事件。"
+                await interaction.response.send_message(
+                    text,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+                await self._after_action(session, channel_id, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def accept_bluff(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, BluffGame):
+            await self._error(interaction, "這不是新版吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.accept(interaction.user.id)
+                await interaction.response.send_message(message)
+                await self._refresh(session, channel_id)
+                if session.game.phase is Phase.FINISHED:
+                    await self._finish_game(session, interaction.channel)
+                else:
+                    await self._announce_turn(session, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def arm_bluff(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, BluffGame):
+            await self._error(interaction, "這不是新版吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                message = session.game.arm(interaction.user.id)
+                await interaction.response.send_message(message)
+                await self._refresh(session, channel_id)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def trigger_bluff(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self._session(channel_id)
+        if session is None or not isinstance(session.game, BluffGame):
+            await self._error(interaction, "這不是新版吹牛牌桌。")
+            return
+        try:
+            async with session.lock:
+                died = session.game.pull_trigger(interaction.user.id)
+                message = "槍響了，你被淘汰。" if died else "沒有擊發，你平安存活。"
+                await interaction.response.send_message(message)
+                await self._after_action(session, channel_id, interaction.channel)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
     async def show_old_maid_picker(self, interaction: discord.Interaction, channel_id: int) -> None:
         session = self._session(channel_id)
         if session is None or not isinstance(session.game, OldMaidGame):
             await self._error(interaction, "這不是抽鬼牌牌桌。")
             return
         game = session.game
-        if game.phase is not Phase.PLAYING or interaction.user.id != game.current_player_id:
-            current = game.player_name(game.current_player_id) if game.phase is Phase.PLAYING else "無"
-            await self._error(interaction, f"還沒輪到你，現在是 {current}。")
+        try:
+            async with session.lock:
+                if game.finish_if_complete():
+                    self._persist_table(channel_id)
+                    completed = True
+                else:
+                    completed = False
+                    target_id, count, turn_token = game.prepare_draw(interaction.user.id)
+                    self._persist_table(channel_id)
+        except GameError as error:
+            await self._error(interaction, str(error))
             return
-        target_id = game.target_player_id
+        if completed:
+            await interaction.response.send_message("牌局已經結束。", ephemeral=True)
+            await self._refresh(session, channel_id)
+            await self._finish_game(session, interaction.channel)
+            return
         await interaction.response.send_message(
-            f"從 {game.player_name(target_id)} 的 {len(game.hands[target_id])} 張牌中選一張：",
+            f"從 {game.player_name(target_id)} 的 {count} 張牌中選一張：",
             view=OldMaidDrawView(
                 self,
                 channel_id,
                 interaction.user.id,
                 target_id,
-                len(game.hands[target_id]),
-                game.turn_token,
+                count,
+                turn_token,
             ),
             ephemeral=True,
         )
@@ -1693,16 +2724,23 @@ class CardsCog(commands.Cog):
             )
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
+        thread: discord.Thread | None = None
         try:
             thread = await channel.create_thread(
                 name=f"塔羅｜{spread.name}｜{display_name(interaction.user)}",
-                type=discord.ChannelType.public_thread,
+                type=discord.ChannelType.private_thread,
                 auto_archive_duration=1440,
-                reason="建立塔羅牌局討論串",
+                reason="建立私人塔羅牌局討論串",
             )
+            await thread.add_user(interaction.user)
         except (discord.Forbidden, discord.HTTPException):
+            if thread is not None:
+                try:
+                    await thread.delete(reason="無法邀請塔羅牌局發起者，清理空討論串")
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
             await interaction.followup.send(
-                "無法建立討論串。請給我建立公開討論串與在討論串傳訊息的權限。",
+                "無法建立或邀請你進入私人討論串。請給我「建立私人討論串」與「在討論串中傳送訊息」權限。",
                 ephemeral=True,
             )
             return
@@ -1979,7 +3017,621 @@ class CardsCog(commands.Cog):
             file=discord.File(io.BytesIO(encoded), filename=filename), ephemeral=True
         )
 
-    def make_embed(self, game: CardGame, session: TableSession | None = None) -> discord.Embed:
+    def make_werewolf_embed(self, session: WerewolfTableSession) -> discord.Embed:
+        game = session.game
+        phase_names = {
+            WerewolfPhase.LOBBY: "等待玩家",
+            WerewolfPhase.NIGHT_ACTIONS: f"第 {game.day_number} 夜",
+            WerewolfPhase.RESOLUTION: "結算夜晚",
+            WerewolfPhase.DAY_REVEAL: "公布夜晚結果",
+            WerewolfPhase.LAST_WORDS: "遺言",
+            WerewolfPhase.DAY_DISCUSSION: f"第 {game.day_number} 天討論",
+            WerewolfPhase.VOTING: "放逐投票",
+            WerewolfPhase.GAME_OVER: "遊戲結束",
+        }
+        embed = discord.Embed(title="狼人殺", color=0x8B1E3F)
+        embed.description = f"目前階段：**{phase_names[game.phase]}**"
+        player_lines = []
+        for player in game.players:
+            host = "房主｜" if player.user_id == game.host_id else ""
+            if game.phase is WerewolfPhase.LOBBY:
+                ready = ""
+                if session.confirming:
+                    ready = "已確認｜" if player.user_id in session.ready_ids else "待確認｜"
+                player_lines.append(f"{ready}{host}{player.name}")
+            else:
+                state = "存活" if player.user_id in game.alive_ids else "死亡"
+                player_lines.append(f"{host}{player.name}｜{state}")
+        embed.add_field(name="玩家", value="\n".join(player_lines), inline=False)
+        mode = "森林模式（女巫＋獵人）" if game.rules.forest_mode else "基本模式"
+        tie_names = {"revote": "同票重投", "random": "同票隨機", "no_kill": "同票空刀"}
+        seer_names = {"identity": "完整身分", "camp": "平民／非平民"}
+        embed.add_field(
+            name="本局規則",
+            value=(
+                f"{mode}｜狼人{tie_names[game.rules.wolf_tie]}｜"
+                f"預言家查驗：{seer_names[game.rules.seer_mode]}｜"
+                f"{'有遺言' if game.rules.last_words else '無遺言'}"
+            ),
+            inline=False,
+        )
+        if game.winner is not None:
+            embed.add_field(
+                name="勝利陣營",
+                value="村民陣營" if game.winner == "villagers" else "狼人陣營",
+                inline=False,
+            )
+        if game.log:
+            embed.add_field(name="最近進度", value="\n".join(game.log[-4:]), inline=False)
+        embed.set_footer(text="私人身分與夜間結果只會出現在對應的私人討論串")
+        return embed
+
+    async def _werewolf_main_thread(
+        self, session: WerewolfTableSession
+    ) -> discord.Thread | None:
+        channel = self.bot.get_channel(session.main_thread_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(session.main_thread_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return None
+        return channel if isinstance(channel, discord.Thread) else None
+
+    async def _werewolf_thread(self, thread_id: int | None) -> discord.Thread | None:
+        if thread_id is None:
+            return None
+        channel = self.bot.get_channel(thread_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(thread_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return None
+        return channel if isinstance(channel, discord.Thread) else None
+
+    async def _refresh_werewolf(self, session: WerewolfTableSession) -> None:
+        self._persist_werewolf(session.main_thread_id)
+        if session.message is None:
+            session.message = await self._partial_message(
+                session.main_thread_id, session.message_id
+            )
+        if session.message is not None:
+            try:
+                await session.message.edit(
+                    embed=self.make_werewolf_embed(session),
+                    view=WerewolfMainView(self, session.main_thread_id),
+                )
+            except discord.NotFound:
+                session.message = None
+
+    async def join_werewolf(
+        self, interaction: discord.Interaction, main_thread_id: int
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        try:
+            async with session.lock:
+                if session.confirming:
+                    raise GameError("正在確認玩家，現在不能加入。")
+                session.game.join(interaction.user.id, display_name(interaction.user))
+                await interaction.response.send_message("已加入村莊。", ephemeral=True)
+                await self._refresh_werewolf(session)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def leave_werewolf(
+        self, interaction: discord.Interaction, main_thread_id: int
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        try:
+            async with session.lock:
+                if session.confirming:
+                    raise GameError("正在確認玩家，現在不能離開。")
+                session.game.leave(interaction.user.id)
+                await interaction.response.send_message("已離開村莊。", ephemeral=True)
+                await self._refresh_werewolf(session)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def start_werewolf_confirmation(
+        self, interaction: discord.Interaction, main_thread_id: int
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        try:
+            async with session.lock:
+                session.game.validate_start(interaction.user.id)
+                if session.confirming:
+                    raise GameError("已經在等待玩家確認。")
+                session.confirming = True
+                session.ready_ids.clear()
+                await interaction.response.send_message(
+                    "已開始確認；全員確認後才會分配身分。", ephemeral=True
+                )
+                await self._refresh_werewolf(session)
+                mentions = " ".join(f"<@{p.user_id}>" for p in session.game.players)
+                if interaction.channel is not None:
+                    await interaction.channel.send(
+                        f"{mentions}\n請按「確認參加」。",
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def confirm_werewolf(
+        self, interaction: discord.Interaction, main_thread_id: int
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        try:
+            async with session.lock:
+                if not session.confirming:
+                    raise GameError("房主還沒有開始確認。")
+                player_ids = {player.user_id for player in session.game.players}
+                if interaction.user.id not in player_ids:
+                    raise GameError("你不在這局。")
+                if interaction.user.id in session.ready_ids:
+                    raise GameError("你已確認過了。")
+                session.ready_ids.add(interaction.user.id)
+                remaining = player_ids - session.ready_ids
+                if remaining:
+                    await interaction.response.send_message(
+                        f"確認完成，還有 {len(remaining)} 人未確認。", ephemeral=True
+                    )
+                    await self._refresh_werewolf(session)
+                    return
+                session.game.start(session.game.host_id)
+                session.confirming = False
+                session.ready_ids.clear()
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                await self._create_werewolf_private_threads(session)
+                await self._refresh_werewolf(session)
+                await self._set_werewolf_main_locked(session, True)
+                await self._send_werewolf_night_prompts(session)
+                await interaction.followup.send(
+                    "全員確認，身分已私下發送，第一夜開始。", ephemeral=True
+                )
+        except GameError as error:
+            await self._error(interaction, str(error))
+        except (discord.Forbidden, discord.HTTPException) as error:
+            await self._error(
+                interaction,
+                f"私人討論串建立失敗；請確認我有建立與管理私人討論串的權限（{error}）。",
+            )
+
+    async def _create_werewolf_private_threads(
+        self, session: WerewolfTableSession
+    ) -> None:
+        parent = self.bot.get_channel(session.parent_channel_id)
+        if parent is None:
+            parent = await self.bot.fetch_channel(session.parent_channel_id)
+        if not isinstance(parent, discord.TextChannel):
+            raise GameError("找不到建立村莊的原文字頻道。")
+        guild = parent.guild
+        for player in session.game.players:
+            thread = await parent.create_thread(
+                name=f"狼人殺｜{player.name} 的私人房",
+                type=discord.ChannelType.private_thread,
+                invitable=False,
+                auto_archive_duration=1440,
+                reason="狼人殺玩家私人討論串",
+            )
+            member = guild.get_member(player.user_id) or await guild.fetch_member(player.user_id)
+            await thread.add_user(member)
+            session.private_thread_ids[player.user_id] = thread.id
+            role = session.game.roles[player.user_id]
+            await thread.send(
+                f"你的身分是 **{ROLE_NAMES[role]}**。",
+                view=WerewolfRoleView(self, session.main_thread_id),
+            )
+        wolf_thread = await parent.create_thread(
+            name="狼人殺｜狼人密談",
+            type=discord.ChannelType.private_thread,
+            invitable=False,
+            auto_archive_duration=1440,
+            reason="狼人殺狼人共用討論串",
+        )
+        session.wolf_thread_id = wolf_thread.id
+        wolves = [uid for uid, role in session.game.roles.items() if role is Role.WEREWOLF]
+        for user_id in wolves:
+            member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+            await wolf_thread.add_user(member)
+        await wolf_thread.send(
+            "狼人名單：" + "、".join(f"<@{uid}>" for uid in wolves),
+            view=WerewolfRoleView(self, session.main_thread_id),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        morgue = await parent.create_thread(
+            name="狼人殺｜墓園",
+            type=discord.ChannelType.private_thread,
+            invitable=False,
+            auto_archive_duration=1440,
+            reason="狼人殺死者墓園",
+        )
+        session.morgue_thread_id = morgue.id
+        self._persist_werewolf(session.main_thread_id)
+
+    async def _set_werewolf_main_locked(
+        self, session: WerewolfTableSession, locked: bool
+    ) -> None:
+        thread = await self._werewolf_main_thread(session)
+        if thread is not None:
+            if locked:
+                await thread.edit(archived=True, locked=True)
+            else:
+                await thread.edit(locked=False, archived=False)
+
+    async def _send_werewolf_night_prompts(
+        self, session: WerewolfTableSession
+    ) -> None:
+        game = session.game
+        wolf_thread = await self._werewolf_thread(session.wolf_thread_id)
+        if wolf_thread is not None:
+            await wolf_thread.send(
+                f"第 {game.day_number} 夜：請所有存活狼人分別選擇目標。",
+                view=WerewolfRoleView(self, session.main_thread_id),
+            )
+        for user_id in game.alive_ids:
+            if game.roles[user_id] not in {Role.SEER, Role.WITCH}:
+                continue
+            thread = await self._werewolf_thread(session.private_thread_ids.get(user_id))
+            if thread is not None:
+                await thread.send(
+                    f"第 {game.day_number} 夜：請進行角色行動。",
+                    view=WerewolfRoleView(self, session.main_thread_id),
+                )
+
+    async def open_werewolf_role_action(
+        self, interaction: discord.Interaction, main_thread_id: int
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        game = session.game
+        try:
+            if game.phase is not WerewolfPhase.NIGHT_ACTIONS:
+                raise GameError("目前不是夜間行動階段。")
+            role = game.role_of(interaction.user.id)
+            if interaction.user.id not in game.alive_ids:
+                raise GameError("你已死亡，不能再進行夜間行動。")
+            if role is Role.WEREWOLF:
+                candidates = game.legal_wolf_targets()
+                action = "wolf"
+            elif role is Role.SEER:
+                candidates = [uid for uid in game.alive_ids if uid != interaction.user.id]
+                action = "seer"
+            elif role is Role.WITCH:
+                if game.wolf_vote_complete and game.wolf_target_id is not None:
+                    victim = game.player_name(game.wolf_target_id)
+                    prompt = f"狼人今晚選擇了 **{victim}**。選擇女巫行動："
+                elif game.wolf_vote_complete:
+                    prompt = "狼人今晚空刀。你仍可用毒藥或不用藥："
+                else:
+                    prompt = "狼人尚未完成投票；你可以先用毒藥或不用藥，解藥需等目標確定："
+                await interaction.response.send_message(
+                    prompt,
+                    view=WerewolfWitchView(self, main_thread_id, interaction.user.id),
+                    ephemeral=True,
+                )
+                return
+            else:
+                raise GameError("你的身分今晚沒有主動行動。")
+            await interaction.response.send_message(
+                "請選擇目標：",
+                view=WerewolfTargetView(
+                    self, main_thread_id, interaction.user.id, action, candidates
+                ),
+                ephemeral=True,
+            )
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def werewolf_target_action(
+        self,
+        interaction: discord.Interaction,
+        main_thread_id: int,
+        action: str,
+        target_id: int,
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        try:
+            async with session.lock:
+                game = session.game
+                if action == "wolf":
+                    result = game.wolf_vote(interaction.user.id, target_id)
+                    if result is not None:
+                        text = f"狼人今晚決定襲擊 {game.player_name(result)}。"
+                    elif game.wolf_revote_targets:
+                        text = "狼人票數同票，請在同票目標中重新投票。"
+                    elif game.wolf_vote_complete:
+                        text = "狼人同票，本夜空刀。"
+                    else:
+                        text = "你的狼人票已記錄，等待其他狼人。"
+                elif action == "seer":
+                    result_text = game.seer_check(interaction.user.id, target_id)
+                    text = f"查驗結果：{game.player_name(target_id)} 是 **{result_text}**。"
+                elif action == "witch_poison":
+                    game.witch_choose(interaction.user.id, "poison", target_id)
+                    text = f"你決定毒殺 {game.player_name(target_id)}。"
+                elif action == "day_vote":
+                    exiled = game.day_vote(interaction.user.id, target_id)
+                    text = "投票已記錄。"
+                    await interaction.response.edit_message(content=text, view=None)
+                    if game.phase is not WerewolfPhase.VOTING:
+                        await self._after_werewolf_day_vote(session, exiled)
+                    else:
+                        await self._refresh_werewolf(session)
+                    return
+                elif action == "hunter":
+                    game.hunter_shoot(interaction.user.id, target_id)
+                    text = f"獵人帶走了 {game.player_name(target_id)}。"
+                    await interaction.response.edit_message(content=text, view=None)
+                    main = await self._werewolf_main_thread(session)
+                    if main is not None:
+                        await main.send(text)
+                    await self._move_dead_to_morgue(session, [target_id])
+                    await self._announce_werewolf_win(session)
+                    await self._refresh_werewolf(session)
+                    return
+                else:
+                    raise GameError("未知的狼人殺行動。")
+                await interaction.response.edit_message(content=text, view=None)
+                self._persist_werewolf(main_thread_id)
+                await self._maybe_resolve_werewolf_night(session)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def werewolf_witch_action(
+        self, interaction: discord.Interaction, main_thread_id: int, action: str
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        try:
+            async with session.lock:
+                session.game.witch_choose(interaction.user.id, action)
+                messages = {"save": "已使用解藥。", "pass": "今晚不使用藥。"}
+                await interaction.response.edit_message(
+                    content=messages[action], view=None
+                )
+                self._persist_werewolf(main_thread_id)
+                await self._maybe_resolve_werewolf_night(session)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def _maybe_resolve_werewolf_night(
+        self, session: WerewolfTableSession
+    ) -> None:
+        game = session.game
+        if not game.night_ready():
+            return
+        game.resolve_night()
+        deaths = game.reveal_deaths()
+        await self._set_werewolf_main_locked(session, False)
+        main = await self._werewolf_main_thread(session)
+        if main is not None:
+            if deaths:
+                await main.send(
+                    "天亮了。昨夜死亡：" + "、".join(f"<@{uid}>" for uid in deaths),
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+            else:
+                await main.send("天亮了。昨夜是平安夜，沒有人死亡。")
+        await self._move_dead_to_morgue(session, deaths)
+        await self._announce_werewolf_win(session)
+        await self._refresh_werewolf(session)
+
+    async def _move_dead_to_morgue(
+        self, session: WerewolfTableSession, deaths: list[int]
+    ) -> None:
+        morgue = await self._werewolf_thread(session.morgue_thread_id)
+        if morgue is None or not deaths:
+            return
+        guild = getattr(morgue, "guild", None)
+        for user_id in deaths:
+            member = guild.get_member(user_id) if guild is not None else None
+            if member is None and guild is not None:
+                member = await guild.fetch_member(user_id)
+            if member is not None:
+                await morgue.add_user(member)
+        await morgue.send(
+            "新加入墓園：" + "、".join(f"<@{uid}>" for uid in deaths),
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+
+    async def submit_werewolf_last_words(
+        self, interaction: discord.Interaction, main_thread_id: int, words: str
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        try:
+            async with session.lock:
+                session.game.submit_last_words(interaction.user.id)
+                await interaction.response.send_message(
+                    f"<@{interaction.user.id}> 的遺言：\n{words}",
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+                await self._refresh_werewolf(session)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def open_werewolf_hunter_action(
+        self, interaction: discord.Interaction, main_thread_id: int
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None or not session.game.hunter_queue:
+            await self._error(interaction, "目前沒有獵人可以開槍。")
+            return
+        if session.game.hunter_queue[0] != interaction.user.id:
+            await self._error(interaction, "現在不是你開槍。")
+            return
+        await interaction.response.send_message(
+            "選擇要帶走的存活玩家：",
+            view=WerewolfTargetView(
+                self,
+                main_thread_id,
+                interaction.user.id,
+                "hunter",
+                list(session.game.alive_ids),
+            ),
+            ephemeral=True,
+        )
+
+    async def begin_werewolf_vote(
+        self, interaction: discord.Interaction, main_thread_id: int
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        try:
+            async with session.lock:
+                if session.game.hunter_queue:
+                    raise GameError("請先完成獵人開槍。")
+                session.game.begin_vote(interaction.user.id)
+                await interaction.response.send_message("放逐投票開始。")
+                await self._refresh_werewolf(session)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def open_werewolf_vote(
+        self, interaction: discord.Interaction, main_thread_id: int
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        if interaction.user.id not in session.game.alive_ids:
+            await self._error(interaction, "只有存活玩家可以投票。")
+            return
+        await interaction.response.send_message(
+            "選擇放逐對象（可以投自己）：",
+            view=WerewolfTargetView(
+                self,
+                main_thread_id,
+                interaction.user.id,
+                "day_vote",
+                list(session.game.alive_ids),
+            ),
+            ephemeral=True,
+        )
+
+    async def _after_werewolf_day_vote(
+        self, session: WerewolfTableSession, exiled: int | None
+    ) -> None:
+        main = await self._werewolf_main_thread(session)
+        if main is not None:
+            if exiled is None:
+                await main.send("放逐投票同票，本日沒有人被放逐。")
+            else:
+                await main.send(
+                    f"<@{exiled}> 被放逐。",
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+        await self._move_dead_to_morgue(session, [exiled] if exiled is not None else [])
+        await self._announce_werewolf_win(session)
+        await self._refresh_werewolf(session)
+
+    async def begin_werewolf_night(
+        self, interaction: discord.Interaction, main_thread_id: int
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        try:
+            async with session.lock:
+                if interaction.user.id != session.game.host_id:
+                    raise GameError("只有房主可以進入下一夜。")
+                if session.game.hunter_queue:
+                    raise GameError("請先完成獵人開槍。")
+                if session.game.phase is not WerewolfPhase.DAY_DISCUSSION:
+                    raise GameError("目前不能進入下一夜。")
+                if not session.game.day_votes:
+                    raise GameError("請先完成本日放逐投票。")
+                session.game.begin_night()
+                await interaction.response.send_message("夜晚開始，主討論串即將鎖定。")
+                await self._refresh_werewolf(session)
+                await self._set_werewolf_main_locked(session, True)
+                await self._send_werewolf_night_prompts(session)
+        except GameError as error:
+            await self._error(interaction, str(error))
+
+    async def _announce_werewolf_win(self, session: WerewolfTableSession) -> None:
+        if session.game.winner is None:
+            return
+        main = await self._werewolf_main_thread(session)
+        if main is not None:
+            side = "村民陣營" if session.game.winner == "villagers" else "狼人陣營"
+            roles = "\n".join(
+                f"<@{uid}>：{ROLE_NAMES[role]}"
+                for uid, role in session.game.roles.items()
+            )
+            await main.send(
+                f"**遊戲結束，{side}獲勝！**\n{roles}",
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+        await self._set_werewolf_main_locked(session, False)
+
+    async def end_werewolf(
+        self, interaction: discord.Interaction, main_thread_id: int
+    ) -> None:
+        session = self.werewolf_sessions.get(main_thread_id)
+        if session is None:
+            await self._error(interaction, "這局狼人殺已不存在。")
+            return
+        if interaction.user.id != session.game.host_id:
+            await self._error(interaction, "只有房主可以取消或結束整局。")
+            return
+        await interaction.response.send_message("狼人殺已由房主結束。", ephemeral=True)
+        async with session.lock:
+            session.game.phase = WerewolfPhase.GAME_OVER
+            main = await self._werewolf_main_thread(session)
+            if main is not None:
+                try:
+                    await main.edit(locked=False, archived=False)
+                    await main.send("**狼人殺已由房主結束。**")
+                    if session.message is not None:
+                        await session.message.edit(
+                            embed=self.make_werewolf_embed(session), view=None
+                        )
+                    await main.edit(archived=True, locked=True)
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+            thread_ids = set(session.private_thread_ids.values())
+            thread_ids.update(
+                thread_id
+                for thread_id in (session.wolf_thread_id, session.morgue_thread_id)
+                if thread_id is not None
+            )
+            for thread_id in thread_ids:
+                thread = await self._werewolf_thread(thread_id)
+                if thread is not None:
+                    try:
+                        await thread.edit(archived=True, locked=True)
+                    except (discord.Forbidden, discord.HTTPException):
+                        pass
+            self.werewolf_sessions.pop(main_thread_id, None)
+            self.session_store.delete(main_thread_id)
+
+    def make_embed(
+        self, game: CardGame | BluffGame, session: TableSession | None = None
+    ) -> discord.Embed:
         colors = {Phase.LOBBY: 0x5865F2, Phase.PLAYING: 0x2ECC71, Phase.FINISHED: 0xF1C40F}
         embed = discord.Embed(title=f"🃏 {game.kind}", color=colors[game.phase])
         player_lines = []
@@ -2007,6 +3659,14 @@ class CardsCog(commands.Cog):
                     value="小王、大王已加入" if game.include_jokers else "不使用鬼牌",
                     inline=False,
                 )
+            elif isinstance(game, CheatGame):
+                embed.add_field(name="模式", value=game.mode_name, inline=False)
+            elif isinstance(game, BluffGame):
+                settings = [game.mode_name]
+                settings.append("俄羅斯輪盤" if game.russian_roulette else f"{game.failure_limit} 次失敗額度")
+                if game.text_punishment:
+                    settings.append("文字懲罰")
+                embed.add_field(name="模式", value="｜".join(settings), inline=False)
             elif isinstance(game, NinetyNineGame):
                 embed.add_field(
                     name="本局設定",
@@ -2045,6 +3705,66 @@ class CardsCog(commands.Cog):
                     )
             elif game.winner_id is not None:
                 embed.description = f"**{game.player_name(game.winner_id)}** 是 99 最終贏家！"
+        elif isinstance(game, CheatGame):
+            if game.phase is Phase.PLAYING:
+                if game.awaiting_challenge and game.last_claimant_id is not None:
+                    embed.description = (
+                        f"**{game.player_name(game.last_claimant_id)}** 宣告了 "
+                        f"{len(game.last_play_cards)} 張 {game.claim_text}\n"
+                        f"由 **{game.player_name(game.current_player_id)}** 決定抓不抓；"
+                        "其他玩家也可以抓吹牛。"
+                    )
+                else:
+                    embed.description = (
+                        f"輪到 **{game.player_name(game.current_player_id)}** 蓋牌\n"
+                        f"本回合宣告：**{game.claim_text}**"
+                    )
+                embed.add_field(name="桌面", value=f"{len(game.pile)} 張蓋牌", inline=False)
+                embed.add_field(name="模式", value=game.mode_name, inline=False)
+            elif game.winner_id is not None:
+                embed.description = f"**{game.player_name(game.winner_id)}** 出完手牌，獲勝！"
+        elif isinstance(game, BluffGame):
+            embed.add_field(name="桌面", value=f"{len(game.pile)} 張蓋牌", inline=False)
+            mode_text = game.mode_name
+            if game.mode == "fixed" and game.fixed_rank is not None:
+                mode_text += f"｜本局固定宣告 {RANK_TEXT[game.fixed_rank]}"
+            embed.add_field(name="模式", value=mode_text, inline=False)
+            if game.phase is Phase.PLAYING:
+                if game.roulette_queue:
+                    action = "扣下扳機" if game.armed else "上膛"
+                    embed.description = (
+                        f"輪到 **{game.player_name(game.roulette_queue[0])}** {action}。"
+                    )
+                elif game.awaiting_challenge and game.last_claimant_id is not None:
+                    embed.description = (
+                        f"**{game.player_name(game.last_claimant_id)}** 宣告 "
+                        f"{claim_text(game.last_claim)}\n"
+                        f"由 **{game.player_name(game.current_player_id)}** 決定接受或質疑。"
+                    )
+                elif game.mode == "free" and not game.organized:
+                    embed.description = "請任一玩家先按「整理牌」，公開移除真正的四條。"
+                else:
+                    embed.description = f"輪到 **{game.player_name(game.current_player_id)}** 蓋牌。"
+                if game.eliminated_ids:
+                    embed.add_field(
+                        name="已淘汰",
+                        value="、".join(game.player_name(uid) for uid in game.eliminated_ids),
+                        inline=False,
+                    )
+                if not game.russian_roulette and game.failure_chances:
+                    embed.add_field(
+                        name="剩餘失敗額度",
+                        value="\n".join(
+                            f"{game.player_name(uid)}：{amount}"
+                            for uid, amount in game.failure_chances.items()
+                            if uid not in game.eliminated_ids
+                        ),
+                        inline=False,
+                    )
+            elif game.winner_id is not None:
+                embed.description = f"**{game.player_name(game.winner_id)}** 獲勝！"
+                if game.loser_id is not None:
+                    embed.description += f"\n首位落敗者：**{game.player_name(game.loser_id)}**"
         else:
             if game.phase is Phase.PLAYING:
                 embed.description = (
@@ -2100,7 +3820,11 @@ class CardsCog(commands.Cog):
         starting_total: int = 50,
         jokers: bool = False,
         mode: str = "normal",
-    ) -> CardGame:
+        *,
+        russian_roulette: bool = False,
+        text_punishment: bool = False,
+        failure_limit: int = 3,
+    ) -> CardGame | BluffGame:
         if game_value == "big_two":
             return BigTwoGame(interaction.user.id, include_jokers=jokers)
         if game_value in {"ninety_nine", "ninety_nine_party"}:
@@ -2110,6 +3834,14 @@ class CardsCog(commands.Cog):
                 starting_total=starting_total,
                 include_jokers=jokers,
                 party_mode=game_value == "ninety_nine_party" or mode in {"party", "party_mod"},
+            )
+        if game_value in {"bluff_free", "bluff_fixed"}:
+            return BluffGame(
+                interaction.user.id,
+                mode="free" if game_value == "bluff_free" else "fixed",
+                russian_roulette=russian_roulette,
+                text_punishment=text_punishment,
+                failure_limit=failure_limit,
             )
         return OldMaidGame(interaction.user.id)
 
@@ -2129,6 +3861,8 @@ class CardsCog(commands.Cog):
             extra = "持有 ♣3，請先出牌。"
         elif isinstance(session.game, NinetyNineGame):
             extra = "請先出牌。"
+        elif isinstance(session.game, (CheatGame, BluffGame)):
+            extra = "請先蓋牌。"
         else:
             extra = "請先抽牌。"
         session.order_message = await channel.send(
@@ -2152,8 +3886,18 @@ class CardsCog(commands.Cog):
         action = (
             "請出牌。"
             if isinstance(session.game, (BigTwoGame, NinetyNineGame))
+            else "請蓋牌。"
+            if isinstance(session.game, (CheatGame, BluffGame))
             else "請抽牌。"
         )
+        if isinstance(session.game, BluffGame) and session.game.roulette_queue:
+            action = "扣下扳機" if session.game.armed else "上膛"
+            await channel.send(
+                f"輪到 <@{session.game.roulette_queue[0]}> {action}。",
+                view=TableView(self, session.message.channel.id) if session.message is not None else None,
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+            return
         await channel.send(
             f"輪到 <@{session.game.current_player_id}>，{action}",
             view=TableView(self, session.message.channel.id) if session.message is not None else None,
@@ -2168,10 +3912,55 @@ class CardsCog(commands.Cog):
     ) -> None:
         await self._refresh(session, channel_id)
         if session.game.phase is Phase.FINISHED:
-            await self._unpin_order(session)
-            self._persist_table(channel_id)
+            await self._finish_game(session, channel)
         else:
             await self._announce_turn(session, channel)
+
+    async def _finish_game(
+        self, session: TableSession, channel: discord.abc.Messageable | None
+    ) -> None:
+        await self._unpin_order(session)
+        channel_id = session.message.channel.id if session.message is not None else session.thread_id
+        if channel_id is not None:
+            self._persist_table(channel_id)
+        if channel is None:
+            return
+        game = session.game
+        if isinstance(game, OldMaidGame):
+            if game.loser_id is None:
+                text = "**抽鬼牌結束**\n這局平手。"
+            else:
+                winners = [
+                    f"<@{player.user_id}>"
+                    for player in game.players
+                    if player.user_id != game.loser_id
+                ]
+                text = (
+                    "**抽鬼牌結束**\n"
+                    f"勝利：{'、'.join(winners)}\n"
+                    f"落敗：<@{game.loser_id}>（持有鬼牌）"
+                )
+        elif isinstance(game, BluffGame):
+            winner = f"<@{game.winner_id}>" if game.winner_id is not None else "未產生"
+            loser = f"<@{game.loser_id}>" if game.loser_id is not None else "未產生"
+            text = f"**{game.kind} 結束**\n勝利：{winner}\n首位落敗：{loser}"
+        else:
+            winner_id = getattr(game, "winner_id", None)
+            if winner_id is not None:
+                losers = [
+                    f"<@{player.user_id}>"
+                    for player in game.players
+                    if player.user_id != winner_id
+                ]
+                text = f"**{game.kind} 結束**\n勝利：<@{winner_id}>"
+                if losers:
+                    text += f"\n落敗：{'、'.join(losers)}"
+            else:
+                text = f"**{game.kind} 結束**"
+        await channel.send(
+            text,
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
 
     async def _unpin_order(self, session: TableSession) -> None:
         if session.order_message is None and session.order_message_id is not None:
@@ -2195,12 +3984,14 @@ class CardsCog(commands.Cog):
 class CardPartyBot(commands.Bot):
     INTRODUCTION = (
         "嗨！我是 Oreno Tong，我目前在線上。\n"
-        "使用 `/card poker` 可以快速建立撲克牌局，`/card tarot` 可以建立塔羅牌局，"
+        "使用 `/card poker` 可以快速建立撲克牌局，`/card werewolf` 可以建立狼人殺，"
+        "`/card tarot` 可以建立塔羅牌局，"
         "`/card story` 可以抽故事靈感，`/card oracle` 可以抽 Emoji 神諭。"
     )
 
     def __init__(self) -> None:
         super().__init__(command_prefix=commands.when_mentioned, intents=discord.Intents.default())
+        self.session_store = SessionStore()
         self._cleaned_guild_ids: set[int] = set()
         self.interaction_server: InteractionServer | None = None
 
@@ -2238,6 +4029,23 @@ class CardPartyBot(commands.Bot):
         await self._clear_guild_commands(guild)
 
     async def on_message(self, message: discord.Message) -> None:
+        cog = self.get_cog("CardsCog")
+        if isinstance(cog, CardsCog) and isinstance(message.channel, discord.Thread):
+            session = cog.werewolf_sessions.get(message.channel.id)
+            if (
+                session is not None
+                and not message.author.bot
+                and session.game.phase not in {WerewolfPhase.LOBBY, WerewolfPhase.GAME_OVER}
+                and message.author.id not in session.game.alive_ids
+            ):
+                try:
+                    await message.delete()
+                    await message.author.send(
+                        "你在這局狼人殺中已死亡，請改到墓園討論串聊天。"
+                    )
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+                return
         # Discord still provides message content for messages that directly mention
         # the bot, so this works without enabling the privileged Message Content Intent.
         if (

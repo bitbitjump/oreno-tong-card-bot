@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable
 
-from .cards import Card, RANK_POWER, SUIT_POWER, cards_text, full_deck, sort_cards
+from .cards import Card, RANK_POWER, RANK_TEXT, SUIT_POWER, cards_text, full_deck, sort_cards
 
 
 class GameError(ValueError):
@@ -328,14 +328,8 @@ class OldMaidGame:
         self.turn_token += 1
         self.loser_id = None
         self.log = ["已隨機排定玩家順序並丟棄所有成對的牌，開始抽牌。"]
-        remaining = [player.user_id for player in self.players if self.hands[player.user_id]]
-        if len(remaining) <= 1:
-            self.phase = Phase.FINISHED
-            self.loser_id = remaining[0] if remaining else None
-            if self.loser_id is not None:
-                self.log.append(f"👻 {self.player_name(self.loser_id)} 拿著鬼牌，輸了這局。")
-        else:
-            self.phase = Phase.PLAYING
+        self.phase = Phase.PLAYING
+        self.finish_if_complete()
 
     def validate_start(self, user_id: int) -> None:
         if user_id != self.host_id:
@@ -357,6 +351,36 @@ class OldMaidGame:
         if user_id not in self.hands:
             raise GameError("你不在這桌。")
         return self.hands[user_id]
+
+    def finish_if_complete(self) -> bool:
+        """Finish as soon as no more legal draws can exist."""
+        if self.phase is not Phase.PLAYING:
+            return False
+        remaining = [
+            player.user_id for player in self.players if self.hands.get(player.user_id)
+        ]
+        if len(remaining) > 1:
+            return False
+        self.phase = Phase.FINISHED
+        self.loser_id = remaining[0] if remaining else None
+        if self.loser_id is not None:
+            self.log.append(f"{self.player_name(self.loser_id)} 拿著鬼牌，輸了這局。")
+        else:
+            self.log.append("牌全部配對完畢，這局平手。")
+        return True
+
+    def prepare_draw(self, user_id: int) -> tuple[int, int, int]:
+        """Shuffle the hidden target hand whenever a fresh picker is opened."""
+        if self.finish_if_complete():
+            raise GameError("牌局已經結束。")
+        if self.phase is not Phase.PLAYING:
+            raise GameError("目前沒有進行中的牌局。")
+        if user_id != self.current_player_id:
+            raise GameError(f"還沒輪到你，現在是 {self.player_name(self.current_player_id)}。")
+        target_id = self.target_player_id
+        self.rng.shuffle(self.hands[target_id])
+        self.turn_token += 1
+        return target_id, len(self.hands[target_id]), self.turn_token
 
     def draw(self, user_id: int, target_id: int, card_index: int, turn_token: int) -> tuple[Card, bool]:
         if self.phase is not Phase.PLAYING:
@@ -387,15 +411,7 @@ class OldMaidGame:
             public_message += "。"
         self.log.append(public_message)
 
-        remaining = [player.user_id for player in self.players if self.hands[player.user_id]]
-        if len(remaining) <= 1:
-            self.phase = Phase.FINISHED
-            self.loser_id = remaining[0] if remaining else None
-            if self.loser_id is not None:
-                self.log.append(f"👻 {self.player_name(self.loser_id)} 拿著鬼牌，輸了這局。")
-            else:
-                self.log.append("牌全部配對完畢，這局平手。")
-        else:
+        if not self.finish_if_complete():
             self.turn_index = self._next_index(self.turn_index)
             self.turn_token += 1
         return card, made_pair
@@ -417,6 +433,290 @@ class OldMaidGame:
             if self.hands.get(self.players[candidate].user_id):
                 return candidate
         raise GameError("已經沒有可抽牌的玩家。")
+
+    def _index_of(self, user_id: int) -> int:
+        return next(index for index, player in enumerate(self.players) if player.user_id == user_id)
+
+    def player_name(self, user_id: int) -> str:
+        return next(player.name for player in self.players if player.user_id == user_id)
+
+
+CHEAT_SEQUENCE = (14, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+
+
+@dataclass(slots=True)
+class CheatGame:
+    """Bluffing game with same-rank and A-to-K modes."""
+
+    host_id: int
+    mode: str = "same"
+    rng: random.Random = field(default_factory=random.Random)
+    players: list[Player] = field(default_factory=list)
+    hands: dict[int, list[Card]] = field(default_factory=dict)
+    phase: Phase = Phase.LOBBY
+    turn_index: int = 0
+    pile: list[Card] = field(default_factory=list)
+    last_play_cards: list[Card] = field(default_factory=list)
+    claim_rank: int | None = None
+    last_claimant_id: int | None = None
+    awaiting_challenge: bool = False
+    passed_ids: set[int] = field(default_factory=set)
+    pending_winner_id: int | None = None
+    winner_id: int | None = None
+    turn_token: int = 0
+    log: list[str] = field(default_factory=list)
+
+    min_players: int = 2
+    max_players: int = 8
+
+    def __post_init__(self) -> None:
+        if self.mode not in {"same", "sequence"}:
+            raise ValueError(f"Unknown Cheat mode: {self.mode}")
+
+    @property
+    def kind(self) -> str:
+        return "吹牛｜同點數" if self.mode == "same" else "吹牛｜A→K"
+
+    @property
+    def mode_name(self) -> str:
+        return "同點數回合制" if self.mode == "same" else "A→K 順序制"
+
+    def join(self, user_id: int, name: str) -> None:
+        if self.phase is not Phase.LOBBY:
+            raise GameError("牌局已經開始。")
+        if any(player.user_id == user_id for player in self.players):
+            raise GameError("你已經在牌桌內。")
+        if len(self.players) >= self.max_players:
+            raise GameError("這桌已經滿了。")
+        self.players.append(Player(user_id, name))
+
+    def leave(self, user_id: int) -> None:
+        if self.phase is not Phase.LOBBY:
+            raise GameError("牌局開始後不能離桌。")
+        if not any(player.user_id == user_id for player in self.players):
+            raise GameError("你不在這桌。")
+        self.players = [player for player in self.players if player.user_id != user_id]
+        if self.host_id == user_id and self.players:
+            self.host_id = self.players[0].user_id
+
+    def validate_start(self, user_id: int) -> None:
+        if user_id != self.host_id:
+            raise GameError("只有房主可以開始。")
+        if self.phase is Phase.PLAYING:
+            raise GameError("牌局正在進行。")
+        if not self.min_players <= len(self.players) <= self.max_players:
+            raise GameError("吹牛需要 2～8 位玩家。")
+
+    def start(self, user_id: int) -> None:
+        self.validate_start(user_id)
+        self.rng.shuffle(self.players)
+        deck = full_deck()
+        self.rng.shuffle(deck)
+        self.hands = {player.user_id: [] for player in self.players}
+        for index, card in enumerate(deck):
+            self.hands[self.players[index % len(self.players)].user_id].append(card)
+        for hand in self.hands.values():
+            sort_cards(hand)
+        self.phase = Phase.PLAYING
+        self.turn_index = 0
+        self.pile = []
+        self.last_play_cards = []
+        self.claim_rank = 14 if self.mode == "sequence" else None
+        self.last_claimant_id = None
+        self.awaiting_challenge = False
+        self.passed_ids.clear()
+        self.pending_winner_id = None
+        self.winner_id = None
+        self.turn_token += 1
+        self.log = [f"使用「{self.mode_name}」，{self.player_name(self.current_player_id)} 先出牌。"]
+
+    @property
+    def current_player_id(self) -> int:
+        return self.players[self.turn_index].user_id
+
+    def hand(self, user_id: int) -> list[Card]:
+        if user_id not in self.hands:
+            raise GameError("你不在這桌。")
+        return self.hands[user_id]
+
+    @property
+    def claim_text(self) -> str:
+        return RANK_TEXT[self.claim_rank] if self.claim_rank is not None else "尚未指定"
+
+    def play(
+        self, user_id: int, card_codes: Iterable[str], claim_rank: int | None = None
+    ) -> str:
+        self._require_turn(user_id)
+        codes = list(card_codes)
+        if not 1 <= len(codes) <= 4 or len(set(codes)) != len(codes):
+            raise GameError("每次必須蓋 1～4 張不重複的牌。")
+        hand_by_code = {card.code: card for card in self.hand(user_id)}
+        if any(code not in hand_by_code for code in codes):
+            raise GameError("選取的牌已失效，請重新打開手牌。")
+        if self.mode == "same":
+            if self.claim_rank is None:
+                if claim_rank not in CHEAT_SEQUENCE:
+                    raise GameError("新回合必須選擇要宣告的點數。")
+                self.claim_rank = claim_rank
+            elif claim_rank is not None and claim_rank != self.claim_rank:
+                raise GameError(f"這回合只能宣告 {self.claim_text}。")
+        else:
+            assert self.claim_rank is not None
+
+        played = [hand_by_code[code] for code in codes]
+        for card in played:
+            self.hands[user_id].remove(card)
+        self.pile.extend(played)
+        self.last_play_cards = played
+        self.last_claimant_id = user_id
+        self.awaiting_challenge = True
+        self.pending_winner_id = user_id if not self.hands[user_id] else None
+        self.turn_index = self._next_active_index(self.turn_index)
+        self.turn_token += 1
+        message = (
+            f"{self.player_name(user_id)} 蓋下 {len(played)} 張牌，"
+            f"宣告是 {len(played)} 張 {self.claim_text}。"
+        )
+        self.log.append(message)
+        return message
+
+    def continue_without_challenge(self, user_id: int) -> str:
+        if self.phase is not Phase.PLAYING or not self.awaiting_challenge:
+            raise GameError("現在沒有可放行的出牌。")
+        if user_id != self.current_player_id:
+            raise GameError(f"由 {self.player_name(self.current_player_id)} 決定是否抓吹牛。")
+        if self.pending_winner_id is not None:
+            winner_id = self.pending_winner_id
+            self.winner_id = winner_id
+            self.phase = Phase.FINISHED
+            self.awaiting_challenge = False
+            message = f"沒有人抓吹牛，{self.player_name(winner_id)} 出完手牌，獲勝！"
+            self.log.append(message)
+            return message
+
+        previous_claim = self.claim_rank
+        self.awaiting_challenge = False
+        self.last_play_cards = []
+        self.pending_winner_id = None
+        if self.mode == "sequence":
+            assert previous_claim is not None
+            self.claim_rank = self._next_rank(previous_claim)
+        elif self._all_others_passed(self.last_claimant_id):
+            leader_id = self.last_claimant_id
+            assert leader_id is not None
+            self._begin_new_round(leader_id)
+            message = f"全員都已 Pass，由 {self.player_name(leader_id)} 開始新回合。"
+            self.log.append(message)
+            return message
+        else:
+            self.turn_index = self._next_eligible_index(self.turn_index - 1)
+        self.turn_token += 1
+        message = "沒有人抓吹牛，繼續出牌。"
+        self.log.append(message)
+        return message
+
+    def pass_turn(self, user_id: int) -> str:
+        self._require_turn(user_id)
+        if self.mode != "same":
+            raise GameError("A→K 順序制不能 Pass。")
+        if self.claim_rank is None or self.last_claimant_id is None:
+            raise GameError("新回合的首家不能 Pass。")
+        self.passed_ids.add(user_id)
+        message = f"{self.player_name(user_id)} Pass。"
+        if self._all_others_passed(self.last_claimant_id):
+            leader_id = self.last_claimant_id
+            self._begin_new_round(leader_id)
+            message += f" 全員都已 Pass，新回合由 {self.player_name(leader_id)} 開始。"
+        else:
+            self.turn_index = self._next_eligible_index(self.turn_index)
+            self.turn_token += 1
+        self.log.append(message)
+        return message
+
+    def challenge(self, user_id: int) -> tuple[str, bool, list[Card]]:
+        if self.phase is not Phase.PLAYING or not self.awaiting_challenge:
+            raise GameError("現在沒有可抓的吹牛。")
+        if user_id not in self.hands:
+            raise GameError("你不在這桌。")
+        if user_id == self.last_claimant_id:
+            raise GameError("不能抓自己吹牛。")
+        assert self.last_claimant_id is not None and self.claim_rank is not None
+        claimant_id = self.last_claimant_id
+        revealed = list(self.last_play_cards)
+        truthful = all(card.rank == self.claim_rank for card in revealed)
+        loser_id = user_id if truthful else claimant_id
+        challenge_winner_id = claimant_id if truthful else user_id
+        self.hands[loser_id].extend(self.pile)
+        sort_cards(self.hands[loser_id])
+        self.pile = []
+        self.awaiting_challenge = False
+        self.last_play_cards = []
+        self.pending_winner_id = None
+        verdict = "實話" if truthful else "吹牛"
+        message = (
+            f"{self.player_name(user_id)} 抓吹牛！翻開是 {cards_text(revealed)}：{verdict}。"
+            f"{self.player_name(loser_id)} 收下桌面所有牌。"
+        )
+        if truthful and not self.hands[claimant_id]:
+            self.winner_id = claimant_id
+            self.phase = Phase.FINISHED
+            message += f" {self.player_name(claimant_id)} 出完手牌，獲勝！"
+        else:
+            next_rank = self._next_rank(self.claim_rank) if self.mode == "sequence" else None
+            self._begin_new_round(challenge_winner_id)
+            if self.mode == "sequence":
+                self.claim_rank = next_rank
+        self.log.append(message)
+        return message, truthful, revealed
+
+    def _require_turn(self, user_id: int) -> None:
+        if self.phase is not Phase.PLAYING:
+            raise GameError("目前沒有進行中的牌局。")
+        if self.awaiting_challenge:
+            raise GameError("請先決定要抓吹牛，還是不抓繼續。")
+        if user_id != self.current_player_id:
+            raise GameError(f"還沒輪到你，現在是 {self.player_name(self.current_player_id)}。")
+
+    def _begin_new_round(self, leader_id: int) -> None:
+        self.pile = []
+        self.last_play_cards = []
+        self.claim_rank = 14 if self.mode == "sequence" else None
+        self.last_claimant_id = None
+        self.awaiting_challenge = False
+        self.passed_ids.clear()
+        self.pending_winner_id = None
+        self.turn_index = self._index_of(leader_id)
+        self.turn_token += 1
+
+    def _all_others_passed(self, claimant_id: int | None) -> bool:
+        if claimant_id is None:
+            return False
+        return all(
+            player.user_id == claimant_id
+            or not self.hands[player.user_id]
+            or player.user_id in self.passed_ids
+            for player in self.players
+        )
+
+    def _next_active_index(self, index: int) -> int:
+        for offset in range(1, len(self.players) + 1):
+            candidate = (index + offset) % len(self.players)
+            if self.hands[self.players[candidate].user_id]:
+                return candidate
+        return index
+
+    def _next_eligible_index(self, index: int) -> int:
+        for offset in range(1, len(self.players) + 1):
+            candidate = (index + offset) % len(self.players)
+            user_id = self.players[candidate].user_id
+            if self.hands[user_id] and user_id not in self.passed_ids:
+                return candidate
+        assert self.last_claimant_id is not None
+        return self._index_of(self.last_claimant_id)
+
+    @staticmethod
+    def _next_rank(rank: int) -> int:
+        return CHEAT_SEQUENCE[(CHEAT_SEQUENCE.index(rank) + 1) % len(CHEAT_SEQUENCE)]
 
     def _index_of(self, user_id: int) -> int:
         return next(index for index, player in enumerate(self.players) if player.user_id == user_id)
@@ -690,4 +990,4 @@ class NinetyNineGame:
         return next(player.name for player in self.players if player.user_id == user_id)
 
 
-CardGame = BigTwoGame | OldMaidGame | NinetyNineGame
+CardGame = BigTwoGame | OldMaidGame | CheatGame | NinetyNineGame
