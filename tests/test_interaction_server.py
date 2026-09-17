@@ -1,12 +1,16 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 from nacl.signing import SigningKey
 
 from card_party_bot.interaction_server import InteractionServer
+from card_party_bot.guild_modules import default_module_settings
 from card_party_bot.session_store import SessionStore
 
 
@@ -36,10 +40,10 @@ class InteractionServerTest(unittest.IsolatedAsyncioTestCase):
         self.temp_directory = tempfile.TemporaryDirectory()
         self.signing_key = SigningKey.generate()
         self.bot = _Bot(Path(self.temp_directory.name) / "state.sqlite3")
-        receiver = InteractionServer(
+        self.receiver = InteractionServer(
             self.bot, self.signing_key.verify_key.encode().hex()
         )
-        self.client = TestClient(TestServer(receiver.create_app()))
+        self.client = TestClient(TestServer(self.receiver.create_app()))
         await self.client.start_server()
 
     async def asyncTearDown(self) -> None:
@@ -71,6 +75,109 @@ class InteractionServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/healthz", text)
         self.assertIn("機器人已上線", text)
         self.assertIn("/card settings", text)
+        self.assertIn("/oauth/login", text)
+
+    async def test_oauth_login_requires_server_secret(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            response = await self.client.get("/oauth/login")
+        self.assertEqual(response.status, 503)
+        self.assertIn("/card settings", await response.text())
+
+    async def test_wake_page_contains_invite_button_when_client_id_is_known(self) -> None:
+        with patch.dict(os.environ, {"DISCORD_CLIENT_ID": "1549442873722798213"}):
+            response = await self.client.get("/")
+        text = await response.text()
+        self.assertIn("邀請機器人到我的伺服器", text)
+        self.assertIn("applications.commands", text)
+        self.assertNotIn("permissions=8", text)
+
+    async def test_oauth_dashboard_lists_only_manageable_guilds_and_saves(self) -> None:
+        oauth_env = {
+            "DISCORD_CLIENT_ID": "1234",
+            "DISCORD_CLIENT_SECRET": "secret-for-test",
+            "PUBLIC_BASE_URL": "http://cards.example",
+        }
+        with patch.dict(os.environ, oauth_env, clear=True):
+            login = await self.client.get("/oauth/login", allow_redirects=False)
+            self.assertEqual(login.status, 302)
+            location = login.headers["Location"]
+            query = parse_qs(urlparse(location).query)
+            state = query["state"][0]
+            self.assertEqual(query["scope"], ["identify guilds"])
+            self.assertEqual(
+                query["redirect_uri"], ["http://cards.example/oauth/callback"]
+            )
+
+            with (
+                patch.object(
+                    self.receiver,
+                    "_discord_exchange_code",
+                    AsyncMock(return_value="access-token"),
+                ),
+                patch.object(
+                    self.receiver,
+                    "_discord_oauth_get",
+                    AsyncMock(
+                        side_effect=[
+                            {"id": "20", "username": "tester"},
+                            [
+                                {
+                                    "id": "10",
+                                    "name": "可管理伺服器",
+                                    "permissions": "32",
+                                    "owner": False,
+                                },
+                                {
+                                    "id": "11",
+                                    "name": "一般成員伺服器",
+                                    "permissions": "0",
+                                    "owner": False,
+                                },
+                            ],
+                        ]
+                    ),
+                ),
+            ):
+                callback = await self.client.get(
+                    f"/oauth/callback?code=abc&state={state}",
+                    allow_redirects=False,
+                )
+            self.assertEqual(callback.status, 302)
+            self.assertEqual(callback.headers["Location"], "/dashboard")
+
+            dashboard = await self.client.get("/dashboard")
+            text = await dashboard.text()
+            self.assertEqual(dashboard.status, 200)
+            self.assertIn("可管理伺服器", text)
+            self.assertNotIn("一般成員伺服器", text)
+            session = next(iter(self.receiver._dashboard_sessions.values()))
+
+            saved = await self.client.post(
+                "/dashboard/10",
+                data={"csrf": session.csrf_token, "module_old_maid": "on"},
+            )
+            self.assertEqual(saved.status, 200)
+            settings = self.bot.session_store.module_settings(
+                10, default_module_settings()
+            )
+            self.assertTrue(settings["old_maid"])
+            self.assertFalse(settings["big_two"])
+
+    async def test_oauth_dashboard_rejects_bad_csrf(self) -> None:
+        from card_party_bot.interaction_server import OAuthDashboardSession
+
+        self.receiver._dashboard_sessions["session"] = OAuthDashboardSession(
+            user_id=20,
+            display_name="tester",
+            guilds={10: "測試伺服器"},
+            csrf_token="expected",
+            expires_at=10**12,
+        )
+        self.client.session.cookie_jar.update_cookies({"dashboard_session": "session"})
+        response = await self.client.post(
+            "/dashboard/10", data={"csrf": "wrong", "module_big_two": "on"}
+        )
+        self.assertEqual(response.status, 403)
 
     async def test_private_module_page_saves_once(self) -> None:
         token = self.bot.session_store.create_admin_link(10, 20)

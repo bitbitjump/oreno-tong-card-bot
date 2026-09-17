@@ -10,6 +10,12 @@ services:
         sync: false
       - key: DISCORD_PUBLIC_KEY
         sync: false
+      - key: DISCORD_CLIENT_ID
+        sync: false
+      - key: DISCORD_CLIENT_SECRET
+        sync: false
+      - key: DISCORD_OAUTH_REDIRECT_URI
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: ENABLE_HTTP_INTERACTIONS

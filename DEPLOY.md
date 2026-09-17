@@ -77,6 +77,10 @@ https://你的服務名稱.onrender.com/
 
 - `DISCORD_TOKEN`：Discord Bot Token，必填秘密變數。
 - `DISCORD_PUBLIC_KEY`：Developer Portal 的 Application Public Key，建議填入。
+- `DISCORD_CLIENT_ID`：Discord Application ID；啟用網站 Discord 登入時填入。
+- `DISCORD_CLIENT_SECRET`：Discord OAuth2 Client Secret，只能放在雲端秘密變數，不能提交到 Git。
+- `DISCORD_OAUTH_REDIRECT_URI`：完整回呼網址，例如 `https://oreno-tong-card-bot.onrender.com/oauth/callback`。同一網址也必須加入 Developer Portal → OAuth2 → Redirects。
+- `PUBLIC_BASE_URL`：網站根網址，例如 `https://oreno-tong-card-bot.onrender.com`。
 - `DATABASE_URL`：Neon 免費 Postgres 的連線字串，用來保存未完牌局。
 - 不要加入付款方式；若免費額度耗盡，讓服務暫停即可。
 
