@@ -46,10 +46,29 @@ class UnoGameTest(unittest.TestCase):
     def test_basic_play_by_color_and_win(self) -> None:
         game = playing_game()
         game.hands[1] = [card("red", "5", 1)]
+        with self.assertRaisesRegex(GameError, "先按「UNO"):
+            game.play(1, ["red:5:1"])
+        game.call_uno(1)
         message = game.play(1, ["red:5:1"])
         self.assertIn("紅 5", message)
+        self.assertIn("還有 0 張牌", message)
         self.assertEqual(game.winner_id, 1)
         self.assertEqual(game.phase, Phase.FINISHED)
+
+    def test_play_message_announces_remaining_card_count(self) -> None:
+        game = playing_game()
+        game.hands[1] = [card("red", "5", 1), card("blue", "1", 80)]
+        message = game.play(1, ["red:5:1"])
+        self.assertIn("一 目前手上還有 1 張牌", message)
+
+    def test_false_uno_call_can_be_caught(self) -> None:
+        game = playing_game(penalty=2)
+        message = game.call_uno(1)
+        self.assertEqual(message, "一 喊了 UNO！")
+        offender, caught = game.catch_uno(2)
+        self.assertEqual(offender, 1)
+        self.assertIn("亂喊 UNO", caught)
+        self.assertEqual(len(game.hands[1]), 4)
 
     def test_draw_two_stacks_then_draws_total(self) -> None:
         game = playing_game(draw_stacking=True)
@@ -115,12 +134,14 @@ class UnoGameTest(unittest.TestCase):
     def test_round_trip_serialization(self) -> None:
         game = playing_game("party", penalty=4)
         game.pending_draw_count = 2
+        game.false_uno_caller_id = 3
         kind, state = serialize_game(game)
         restored = deserialize_game(kind, state)
         self.assertIsInstance(restored, UnoGame)
         self.assertEqual(kind, "uno_party")
         self.assertEqual(restored.mode, "party")
         self.assertEqual(restored.pending_draw_count, 2)
+        self.assertEqual(restored.false_uno_caller_id, 3)
         self.assertEqual(restored.hands[1][0].label, "紅 5")
 
     def test_invalid_off_turn_play_outside_jump_in(self) -> None:

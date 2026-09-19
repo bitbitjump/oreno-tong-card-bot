@@ -50,7 +50,10 @@ class DiscordCommandStructureTest(unittest.TestCase):
         self.assertIsNone(CardsCog._module_for_interaction(help_command))
 
     def test_disabled_module_rejects_new_game_ephemerally(self) -> None:
-        store = SimpleNamespace(is_module_enabled=lambda *args, **kwargs: False)
+        store = SimpleNamespace(
+            is_module_enabled=lambda *args, **kwargs: False,
+            closed_thread_hosts=lambda: {},
+        )
         cog = CardsCog(SimpleNamespace(session_store=store))
         response = SimpleNamespace(is_done=lambda: False, send_message=AsyncMock())
         interaction = SimpleNamespace(
@@ -81,7 +84,7 @@ class DiscordCommandStructureTest(unittest.TestCase):
                     "tarot", "tarot_rws_daily", "tarot_rws_single",
                     "tarot_rws_three", "tarot_rws_relationship",
                     "tarot_rws_celtic", "tarot_rws_custom", "story", "oracle",
-                    "settings",
+                    "settings", "flip", "forget",
                 ],
             )
             self.assertEqual(
@@ -236,6 +239,59 @@ class DiscordCommandStructureTest(unittest.TestCase):
             self.assertIn("抽牌／接受罰抽", labels)
             self.assertIn("UNO！", labels)
             self.assertIn("抓漏喊", labels)
+        finally:
+            asyncio.run(bot.close())
+
+    def test_uno_order_announcement_shows_starting_card(self) -> None:
+        bot = CardPartyBot()
+        try:
+            cog = CardsCog(bot)
+            game = UnoGame(1)
+            game.players = [Player(1, "房主"), Player(2, "玩家")]
+            game.hands = {1: [], 2: []}
+            game.discard_pile = [UnoCard("red", "5", 1)]
+            game.current_color = "red"
+            game.phase = Phase.PLAYING
+            session = TableSession(game)
+            sent_message = SimpleNamespace(id=123, pin=AsyncMock())
+            channel = SimpleNamespace(send=AsyncMock(return_value=sent_message))
+
+            asyncio.run(cog._announce_order(session, channel))
+
+            announcement = channel.send.await_args.args[0]
+            self.assertIn("起始牌：**紅 5**", announcement)
+            self.assertIn("目前顏色：紅", announcement)
+            sent_message.pin.assert_awaited_once()
+        finally:
+            asyncio.run(bot.close())
+
+    def test_uno_draw_result_and_next_turn_share_buttons(self) -> None:
+        bot = CardPartyBot()
+        try:
+            cog = CardsCog(bot)
+            game = UnoGame(1)
+            game.players = [Player(1, "房主"), Player(2, "玩家")]
+            game.hands = {
+                1: [UnoCard("red", "5", 1)],
+                2: [UnoCard("blue", "5", 2)],
+            }
+            game.discard_pile = [UnoCard("red", "1", 3)]
+            game.current_color = "red"
+            game.turn_index = 1
+            game.phase = Phase.PLAYING
+            session = TableSession(game)
+            session.message = SimpleNamespace(channel=SimpleNamespace(id=99))
+            cog.tables[99] = session
+            channel = SimpleNamespace(send=AsyncMock())
+
+            asyncio.run(
+                cog._announce_turn(session, channel, prefix="房主抽了一張牌並結束回合。")
+            )
+
+            announcement = channel.send.await_args.args[0]
+            self.assertIn("抽了一張牌並結束回合", announcement)
+            self.assertIn("輪到 <@2>", announcement)
+            self.assertIsInstance(channel.send.await_args.kwargs["view"], TableView)
         finally:
             asyncio.run(bot.close())
 

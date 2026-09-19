@@ -108,6 +108,18 @@ class SessionStoreTest(unittest.TestCase):
             SessionStore(path).delete(100)
             self.assertEqual(SessionStore(path).load_all(), [])
 
+    def test_closed_thread_host_survives_restart_until_forgotten(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.sqlite3"
+            store = SessionStore(path)
+            store.remember_closed_thread(100, 200, 300)
+
+            restarted = SessionStore(path)
+            self.assertEqual(restarted.closed_thread_hosts(), {100: 300})
+
+            restarted.forget_closed_thread(100)
+            self.assertEqual(SessionStore(path).closed_thread_hosts(), {})
+
     def test_guild_module_settings_are_independent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = SessionStore(Path(directory) / "state.sqlite3")
