@@ -22,7 +22,12 @@ from card_party_bot.uno import UnoGame
 class SessionSerializationTest(unittest.TestCase):
     def test_all_poker_games_round_trip(self) -> None:
         games = [
-            BigTwoGame(1, include_jokers=True, rng=random.Random(1)),
+            BigTwoGame(
+                1,
+                include_jokers=True,
+                allow_triples=False,
+                rng=random.Random(1),
+            ),
             OldMaidGame(1, rng=random.Random(2)),
             NinetyNineGame(1, party_mode=True, rng=random.Random(3)),
             CheatGame(1, mode="same", rng=random.Random(4)),
@@ -42,6 +47,8 @@ class SessionSerializationTest(unittest.TestCase):
             self.assertEqual(restored.players, game.players)
             self.assertEqual(restored.hands, game.hands)
             self.assertEqual(restored.turn_index, game.turn_index)
+            if isinstance(game, BigTwoGame):
+                self.assertEqual(restored.allow_triples, game.allow_triples)
 
     def test_werewolf_round_trip(self) -> None:
         game = WerewolfGame(

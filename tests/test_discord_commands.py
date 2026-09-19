@@ -36,6 +36,9 @@ class DiscordCommandStructureTest(unittest.TestCase):
         action = SimpleNamespace(
             command=SimpleNamespace(qualified_name="card poker join"), data={}
         )
+        help_command = SimpleNamespace(
+            command=SimpleNamespace(qualified_name="card uno help"), data={}
+        )
 
         self.assertEqual(CardsCog._module_for_interaction(direct), "ninety_nine")
         self.assertEqual(CardsCog._module_for_interaction(picker), "old_maid")
@@ -44,6 +47,7 @@ class DiscordCommandStructureTest(unittest.TestCase):
             command=SimpleNamespace(qualified_name="card uno_party create"), data={}
         )
         self.assertEqual(CardsCog._module_for_interaction(uno), "uno")
+        self.assertIsNone(CardsCog._module_for_interaction(help_command))
 
     def test_disabled_module_rejects_new_game_ephemerally(self) -> None:
         store = SimpleNamespace(is_module_enabled=lambda *args, **kwargs: False)
@@ -95,15 +99,16 @@ class DiscordCommandStructureTest(unittest.TestCase):
                     "flip",
                     "forget",
                     "close",
+                    "help",
                 ],
             )
             self.assertEqual(
                 [command.name for command in cog.story.commands],
-                ["three", "full", "character", "hook", "scene", "custom", "add", "list", "delete", "export", "import"],
+                ["three", "full", "character", "hook", "scene", "custom", "add", "list", "delete", "export", "import", "help"],
             )
             self.assertEqual(
                 [command.name for command in cog.oracle.commands],
-                ["draw", "add", "list", "delete", "export", "import"],
+                ["draw", "add", "list", "delete", "export", "import", "help"],
             )
             self.assertEqual(
                 [parameter.name for parameter in cog.story_scene.parameters],
@@ -119,7 +124,7 @@ class DiscordCommandStructureTest(unittest.TestCase):
             self.assertEqual(
                 [parameter.name for parameter in cog.oracle_add.parameters], ["emoji"]
             )
-            self.assertEqual([command.name for command in cog.tarot.commands], ["create"])
+            self.assertEqual([command.name for command in cog.tarot.commands], ["create", "help"])
             self.assertEqual([command.name for command in cog.poker_99.commands], ["create"])
             self.assertEqual(
                 [command.name for command in cog.poker_99_party.commands], ["create"]
@@ -128,12 +133,12 @@ class DiscordCommandStructureTest(unittest.TestCase):
                 [command.name for command in cog.uno.commands],
                 [
                     "create", "create-thread", "join", "leave", "start",
-                    "confirm", "hand", "table", "flip", "forget", "close",
+                    "confirm", "hand", "table", "flip", "forget", "close", "help",
                 ],
             )
             for group in (cog.uno_normal, cog.uno_jump_in, cog.uno_combo, cog.uno_party):
                 self.assertEqual([command.name for command in group.commands], ["create"])
-            self.assertEqual([command.name for command in cog.werewolf.commands], ["create"])
+            self.assertEqual([command.name for command in cog.werewolf.commands], ["create", "help"])
             self.assertFalse(hasattr(cog, "poker_cheat_same"))
             self.assertFalse(hasattr(cog, "poker_cheat_sequence"))
             self.assertEqual(
@@ -142,7 +147,20 @@ class DiscordCommandStructureTest(unittest.TestCase):
         finally:
             asyncio.run(bot.close())
 
-    def test_big_two_lobby_uses_buttons_for_joker_choice(self) -> None:
+    def test_game_help_explains_rule_options(self) -> None:
+        uno = CardsCog._help_embed("uno")
+        poker = CardsCog._help_embed("poker")
+        oracle = CardsCog._help_embed("oracle")
+
+        uno_text = "\n".join(field.value for field in uno.fields)
+        poker_text = "\n".join(field.value for field in poker.fields)
+        oracle_text = "\n".join(field.value for field in oracle.fields)
+        self.assertIn("Draw Stacking", " ".join(field.name for field in uno.fields))
+        self.assertIn("剛抽到的那張", uno_text)
+        self.assertIn("三條", poker_text)
+        self.assertIn("不提供牌位、牌義、解讀", oracle_text)
+
+    def test_big_two_lobby_uses_buttons_for_optional_rules(self) -> None:
         bot = CardPartyBot()
         try:
             cog = CardsCog(bot)
@@ -155,9 +173,13 @@ class DiscordCommandStructureTest(unittest.TestCase):
 
             self.assertIn("使用鬼牌", labels)
             self.assertIn("不使用鬼牌（已選）", labels)
-            self.assertEqual(len(labels), 5)
+            self.assertIn("使用三條（已選）", labels)
+            self.assertIn("不使用三條", labels)
+            self.assertEqual(len(labels), 7)
             joker_rows = {item.row for item in items if "鬼牌" in item.label}
             self.assertEqual(joker_rows, {1})
+            triple_rows = {item.row for item in items if "三條" in item.label}
+            self.assertEqual(triple_rows, {2})
         finally:
             asyncio.run(bot.close())
 

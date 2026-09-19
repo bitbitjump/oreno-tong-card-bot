@@ -122,6 +122,17 @@ class BigTwoRulesTest(unittest.TestCase):
         with self.assertRaisesRegex(GameError, "鬼牌"):
             classify_big_two(cards("3C 4D 5H 6S 15X"))
 
+    def test_triples_can_be_disabled_without_disabling_full_houses(self) -> None:
+        game = make_big_two()
+        game.allow_triples = False
+        game.hands[1] = cards("3C 3D 3H 4C 4D 5C")
+
+        with self.assertRaisesRegex(GameError, "未啟用三條"):
+            game.play(1, ["3C", "3D", "3H"])
+
+        game.play(1, ["3C", "3D", "3H", "4C", "4D"])
+        self.assertEqual(game.current_combo.category_name, "葫蘆")
+
 
 class OldMaidRulesTest(unittest.TestCase):
     def test_discards_initial_pairs(self) -> None:
