@@ -114,7 +114,7 @@ class DiscordCommandStructureTest(unittest.TestCase):
             )
             self.assertEqual(
                 [parameter.name for parameter in cog.oracle_draw.parameters],
-                ["source", "count"],
+                ["source", "location", "question", "count"],
             )
             self.assertEqual(
                 [parameter.name for parameter in cog.oracle_add.parameters], ["emoji"]
@@ -170,6 +170,11 @@ class DiscordCommandStructureTest(unittest.TestCase):
                 for parameter in cog.tarot_quick_create.parameters
                 if parameter.name == "location"
             )
+            oracle_location = next(
+                parameter
+                for parameter in cog.oracle_draw.parameters
+                if parameter.name == "location"
+            )
             poker_location = next(
                 parameter
                 for parameter in cog.direct_big_two_create.parameters
@@ -177,6 +182,10 @@ class DiscordCommandStructureTest(unittest.TestCase):
             )
             self.assertEqual(
                 [choice.value for choice in tarot_location.choices],
+                ["channel", "private_thread"],
+            )
+            self.assertEqual(
+                [choice.value for choice in oracle_location.choices],
                 ["channel", "private_thread"],
             )
             self.assertEqual(
