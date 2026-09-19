@@ -105,6 +105,7 @@ def classify_big_two(cards: Iterable[Card]) -> Combination:
 class BigTwoGame:
     host_id: int
     include_jokers: bool = False
+    allow_triples: bool = True
     rng: random.Random = field(default_factory=random.Random)
     players: list[Player] = field(default_factory=list)
     hands: dict[int, list[Card]] = field(default_factory=dict)
@@ -213,6 +214,8 @@ class BigTwoGame:
             raise GameError("選取的牌已失效，請重新打開手牌。")
         cards = [hand_by_code[code] for code in codes]
         combo = classify_big_two(cards)
+        if combo.size == 3 and not self.allow_triples:
+            raise GameError("本局未啟用三條規則，不能單獨打出三張同點數牌。")
 
         if self.first_play and Card(3, "C") not in cards:
             raise GameError("第一手必須包含 ♣3。")

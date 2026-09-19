@@ -703,6 +703,20 @@ class TableView(discord.ui.View):
                         self._jokers_off,
                         row=1,
                     )
+                    self._button(
+                        "使用三條（已選）" if game.allow_triples else "使用三條",
+                        discord.ButtonStyle.primary if game.allow_triples else discord.ButtonStyle.secondary,
+                        "triples_on",
+                        self._triples_on,
+                        row=2,
+                    )
+                    self._button(
+                        "不使用三條（已選）" if not game.allow_triples else "不使用三條",
+                        discord.ButtonStyle.primary if not game.allow_triples else discord.ButtonStyle.secondary,
+                        "triples_off",
+                        self._triples_off,
+                        row=2,
+                    )
         elif game.phase is Phase.PLAYING:
             self._button("看手牌", discord.ButtonStyle.secondary, "hand", self._hand)
             if isinstance(game, UnoGame):
@@ -792,6 +806,12 @@ class TableView(discord.ui.View):
 
     async def _jokers_off(self, interaction: discord.Interaction) -> None:
         await self.cog.set_jokers(interaction, self.channel_id, enabled=False)
+
+    async def _triples_on(self, interaction: discord.Interaction) -> None:
+        await self.cog.set_triples(interaction, self.channel_id, enabled=True)
+
+    async def _triples_off(self, interaction: discord.Interaction) -> None:
+        await self.cog.set_triples(interaction, self.channel_id, enabled=False)
 
     async def _close(self, interaction: discord.Interaction) -> None:
         await self.cog.close_table(interaction, self.channel_id)
@@ -1202,6 +1222,8 @@ class CardsCog(commands.Cog):
     def _module_for_interaction(cls, interaction: discord.Interaction) -> str | None:
         command = interaction.command
         qualified_name = command.qualified_name if command is not None else ""
+        if qualified_name.endswith(" help"):
+            return None
         if qualified_name.startswith("card poker_big_two"):
             return "big_two"
         if qualified_name.startswith("card poker_old_maid"):
@@ -1388,10 +1410,15 @@ class CardsCog(commands.Cog):
         interaction: discord.Interaction,
         location: app_commands.Choice[str],
         jokers: bool = False,
+        triples: bool = True,
     ) -> None:
         await self._create_direct_table(
             interaction,
-            BigTwoGame(interaction.user.id, include_jokers=jokers),
+            BigTwoGame(
+                interaction.user.id,
+                include_jokers=jokers,
+                allow_triples=triples,
+            ),
             location.value,
         )
 
@@ -2113,6 +2140,168 @@ class CardsCog(commands.Cog):
             f"已匯入 {imported} 張；略過 {skipped} 筆無效或非本伺服器 Emoji。", ephemeral=True
         )
 
+    @staticmethod
+    def _help_embed(topic: str) -> discord.Embed:
+        embed = discord.Embed(color=discord.Color.blurple())
+        if topic == "poker":
+            embed.title = "Poker 遊戲說明"
+            embed.description = (
+                "使用 `/card poker create` 在目前頻道建桌，或用 "
+                "`/card poker create-thread` 自動建立公開遊戲討論串。"
+            )
+            embed.add_field(
+                name="大老二｜3～4 人",
+                value=(
+                    "持有 ♣3 者先出，先清空手牌者獲勝。房主可選鬼牌與是否允許三條；"
+                    "關閉三條不影響葫蘆、鐵支等五張牌型。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="抽鬼牌｜2～8 人",
+                value=(
+                    "使用 52 張牌加一張鬼牌；系統自動丟棄對子，每次抽牌位置重新隨機。"
+                    "最後持有鬼牌者是唯一輸家。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="99／99 Party｜2～8 人",
+                value=(
+                    "輪流出牌並補回手牌；沒有合法牌且任何出法都會超過 99 時淘汰，"
+                    "直到剩一位。Party 保留一般規則，再追加 A 輪轉手牌與 7 指定換牌。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="吹牛｜2～8 人",
+                value=(
+                    "自由宣告可自行宣告張數與點數；指定點數只用 A／J／Q／K 與雙鬼。"
+                    "上一手可被質疑，說謊者或抓錯者承擔收牌／失敗處罰。"
+                ),
+                inline=False,
+            )
+        elif topic == "uno":
+            embed.title = "UNO 模式與選項"
+            embed.description = (
+                "2～10 人、每人 7 張；依顏色、符號或黑牌出牌，第一位清空手牌者獲勝。"
+                "使用 `/card uno create` 或 `/card uno create-thread` 建桌。"
+            )
+            embed.add_field(
+                name="四種模式",
+                value=(
+                    "**一般**：標準輪流出牌。\n"
+                    "**Jump-In**：任何人可搶出與頂牌完全相同的牌。\n"
+                    "**連出**：同回合可依規則一次出多張。\n"
+                    "**Party**：固定加入 7 換手、0 輪轉與 Wild Shuffle Hands。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="Draw Stacking",
+                value=(
+                    "開啟後可用抽牌牌把罰抽往下疊；Cross Stacking 再決定 +2 與 +4 "
+                    "能否跨類型互疊。關閉時，被指定者直接抽牌並失去回合。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="Draw to Play",
+                value=(
+                    "普通抽 1 張且新牌合法時，可立即打出剛抽到的那張，或保留並結束回合。"
+                    "不適用於接受 +2／+4 罰抽。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="Challenge 與 UNO",
+                value=(
+                    "Challenge 用來質疑 Wild +4 是否違規；喊 UNO 與抓漏喊的罰抽張數由"
+                    "房主設定的 penalty 共用。"
+                ),
+                inline=False,
+            )
+        elif topic == "werewolf":
+            embed.title = "狼人殺說明"
+            embed.description = (
+                "5～12 人。使用 `/card werewolf create` 從一般文字頻道建立村莊；"
+                "全員確認後，Bot 會建立公開主討論串與私人角色空間。"
+            )
+            embed.add_field(
+                name="模式與設定",
+                value=(
+                    "基本／森林模式；房主可選狼人平票處理、預言家查驗顯示與是否使用遺言。"
+                    "職業依玩家人數採常見模板分配。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="勝負條件",
+                value="村民陣營淘汰所有狼人即勝；狼人數量達到或超過其他存活玩家時狼人勝。",
+                inline=False,
+            )
+        elif topic == "tarot":
+            embed.title = "塔羅說明"
+            embed.description = (
+                "使用 `/card tarot create` 選 RWS 規則、牌陣與目前頻道／私人討論串。"
+                "可選正逆位、只用大阿爾克那，並輸入問題。"
+            )
+            embed.add_field(
+                name="牌陣",
+                value="每日一張、單張指引、過去現在未來、六張關係、凱爾特十字與自訂張數。",
+                inline=False,
+            )
+            embed.add_field(
+                name="使用方式",
+                value="開始前可洗牌、切牌；開始後逐張抽取。牌義為固定 RWS 參考，不宣稱結果必然發生。",
+                inline=False,
+            )
+        elif topic == "story":
+            embed.title = "故事卡說明"
+            embed.description = "故事卡用來隨機組合創作素材，不判定勝負，也不替玩家續寫完整故事。"
+            embed.add_field(
+                name="快速組合",
+                value=(
+                    "`three`：人、地、事。\n`full`：人、地、物、事、衝突、氣氛。\n"
+                    "`character`：人、人物特徵、目標、秘密。\n`hook`：事件、衝突、秘密。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="自訂與牌庫",
+                value=(
+                    "`scene`／`custom` 可指定各素材張數；來源可選內建、本伺服器自訂或混合。"
+                    "管理自訂牌庫需要「管理伺服器」權限。"
+                ),
+                inline=False,
+            )
+        else:
+            embed.title = "Emoji 神諭說明"
+            embed.description = (
+                "使用 `/card oracle draw` 輸入問題、來源、張數與顯示位置。"
+                "可直接顯示在目前頻道，或建立只邀請提問者的私人討論串。"
+            )
+            embed.add_field(
+                name="抽取規則",
+                value=(
+                    "從內建 Emoji、本伺服器自訂 Emoji 或混合牌池等機率抽 1～10 張；"
+                    "同一次不重複。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="重要限制",
+                value="Bot 只顯示原問題與抽到的 Emoji，不提供牌位、牌義、解讀或建議。",
+                inline=False,
+            )
+        embed.set_footer(text="此說明只有你看得到。")
+        return embed
+
+    async def _send_help(self, interaction: discord.Interaction, topic: str) -> None:
+        await interaction.response.send_message(
+            embed=self._help_embed(topic), ephemeral=True
+        )
+
     @card.command(name="settings", description="取得本伺服器的遊戲模組管理連結")
     @app_commands.guild_only()
     async def settings_command(self, interaction: discord.Interaction) -> None:
@@ -2238,6 +2427,7 @@ class CardsCog(commands.Cog):
         hand_size: app_commands.Range[int, 1, 10] = 5,
         starting_total: app_commands.Range[int, 0, 99] = 50,
         jokers: bool = False,
+        triples: bool = True,
         russian_roulette: bool = False,
         text_punishment: bool = False,
         failure_limit: app_commands.Range[int, 1, 10] = 3,
@@ -2256,6 +2446,7 @@ class CardsCog(commands.Cog):
             hand_size,
             starting_total,
             jokers,
+            triples=triples,
             russian_roulette=russian_roulette,
             text_punishment=text_punishment,
             failure_limit=failure_limit,
@@ -2291,6 +2482,7 @@ class CardsCog(commands.Cog):
         hand_size: app_commands.Range[int, 1, 10] = 5,
         starting_total: app_commands.Range[int, 0, 99] = 50,
         jokers: bool = False,
+        triples: bool = True,
         russian_roulette: bool = False,
         text_punishment: bool = False,
         failure_limit: app_commands.Range[int, 1, 10] = 3,
@@ -2310,6 +2502,7 @@ class CardsCog(commands.Cog):
             hand_size,
             starting_total,
             jokers,
+            triples=triples,
             russian_roulette=russian_roulette,
             text_punishment=text_punishment,
             failure_limit=failure_limit,
@@ -2392,6 +2585,37 @@ class CardsCog(commands.Cog):
             interaction,
             session,
             "已開啟鬼牌模式。" if enabled else "已關閉鬼牌模式。",
+        )
+
+    async def set_triples(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int | None,
+        *,
+        enabled: bool,
+    ) -> None:
+        session = self._session(channel_id)
+        if session is None:
+            await self._error(interaction, "這個頻道目前沒有牌桌。")
+            return
+        game = session.game
+        if not isinstance(game, BigTwoGame):
+            await self._error(interaction, "只有大老二牌桌能設定三條規則。")
+            return
+        if interaction.user.id != game.host_id:
+            await self._error(interaction, "只有房主可以設定三條規則。")
+            return
+        if game.phase is not Phase.LOBBY:
+            await self._error(interaction, "只能在開局前設定三條規則。")
+            return
+        if session.confirming:
+            await self._error(interaction, "玩家確認已開始，三條設定已鎖定。")
+            return
+        game.allow_triples = enabled
+        await self._ack_and_refresh(
+            interaction,
+            session,
+            "已開啟三條規則。" if enabled else "已關閉三條規則。",
         )
 
     @poker.command(name="hand", description="私下查看自己的手牌")
@@ -4445,6 +4669,11 @@ class CardsCog(commands.Cog):
                     value="小王、大王已加入" if game.include_jokers else "不使用鬼牌",
                     inline=False,
                 )
+                embed.add_field(
+                    name="三條規則",
+                    value="可單獨打出三條" if game.allow_triples else "不可單獨打出三條",
+                    inline=False,
+                )
             elif isinstance(game, CheatGame):
                 embed.add_field(name="模式", value=game.mode_name, inline=False)
             elif isinstance(game, BluffGame):
@@ -4645,12 +4874,17 @@ class CardsCog(commands.Cog):
         jokers: bool = False,
         mode: str = "normal",
         *,
+        triples: bool = True,
         russian_roulette: bool = False,
         text_punishment: bool = False,
         failure_limit: int = 3,
     ) -> CardGame | BluffGame:
         if game_value == "big_two":
-            return BigTwoGame(interaction.user.id, include_jokers=jokers)
+            return BigTwoGame(
+                interaction.user.id,
+                include_jokers=jokers,
+                allow_triples=triples,
+            )
         if game_value in {"ninety_nine", "ninety_nine_party"}:
             return NinetyNineGame(
                 interaction.user.id,
@@ -4834,6 +5068,36 @@ class CardsCog(commands.Cog):
             pass
         session.order_message = None
         session.order_message_id = None
+
+    @poker.command(name="help", description="查看 Poker 各遊戲模式與勝負條件")
+    @app_commands.guild_only()
+    async def poker_help(self, interaction: discord.Interaction) -> None:
+        await self._send_help(interaction, "poker")
+
+    @uno.command(name="help", description="查看 UNO 模式、選項與勝負條件")
+    @app_commands.guild_only()
+    async def uno_help(self, interaction: discord.Interaction) -> None:
+        await self._send_help(interaction, "uno")
+
+    @werewolf.command(name="help", description="查看狼人殺模式與勝負條件")
+    @app_commands.guild_only()
+    async def werewolf_help(self, interaction: discord.Interaction) -> None:
+        await self._send_help(interaction, "werewolf")
+
+    @tarot.command(name="help", description="查看塔羅規則、牌陣與使用方式")
+    @app_commands.guild_only()
+    async def tarot_help(self, interaction: discord.Interaction) -> None:
+        await self._send_help(interaction, "tarot")
+
+    @story.command(name="help", description="查看故事卡模式與牌庫來源")
+    @app_commands.guild_only()
+    async def story_help(self, interaction: discord.Interaction) -> None:
+        await self._send_help(interaction, "story")
+
+    @oracle.command(name="help", description="查看 Emoji 神諭抽取規則")
+    @app_commands.guild_only()
+    async def oracle_help(self, interaction: discord.Interaction) -> None:
+        await self._send_help(interaction, "oracle")
 
 
 class CardPartyBot(commands.Bot):

@@ -122,6 +122,7 @@ def serialize_game(game: CardGame | UnoGame) -> tuple[str, dict[str, Any]]:
         return "big_two", {
             **common,
             "include_jokers": game.include_jokers,
+            "allow_triples": game.allow_triples,
             "current_cards": _cards(game.current_cards),
             "last_player_id": game.last_player_id,
             "pass_count": game.pass_count,
@@ -231,7 +232,9 @@ def deserialize_game(game_type: str, state: dict[str, Any]) -> CardGame | UnoGam
         return game
     if game_type == "big_two":
         game: CardGame = BigTwoGame(
-            int(state["host_id"]), include_jokers=bool(state["include_jokers"])
+            int(state["host_id"]),
+            include_jokers=bool(state["include_jokers"]),
+            allow_triples=bool(state.get("allow_triples", True)),
         )
     elif game_type == "old_maid":
         game = OldMaidGame(int(state["host_id"]))
