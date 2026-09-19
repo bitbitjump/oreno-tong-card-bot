@@ -9,8 +9,8 @@
 - **UNO**：一般、Jump-In、連出與 Party；支援疊加、選色、Challenge、喊 UNO、7-0 與 Shuffle Hands。
 - **狼人殺**：基本／森林模式、常見人數模板、私人角色空間、日夜流程、遺言、獵人與放逐投票。
 - **塔羅**：完整 78 張 RWS 牌義、正逆位、Major-only 與六種牌陣。
-- **故事卡**：四種內建靈感組合、自訂抽法與伺服器專屬牌庫。
-- **Emoji 神諭**：抽 1～10 張靜態牌義卡，也能加入伺服器自己的 Emoji。
+- **故事卡**：十種平等素材分類、四種內建靈感組合、場景／自訂抽法與伺服器專屬牌庫。
+- **Emoji 神諭**：從內建 Unicode Emoji 或本伺服器自訂表符中等機率抽 1～10 張，不附牌義。
 
 每個文字頻道可以開一桌。手牌會用 Discord 的「僅你可見」互動訊息顯示，不會公開給其他玩家。
 
@@ -164,19 +164,18 @@ Bot 啟動後會先註冊全域 `/card` 指令，並立即同步到已加入的�
 
 ### 故事卡
 
-- `/card story three`：角色、地點、事件。
-- `/card story full`：角色、地點、物件、事件、衝突、氣氛。
-- `/card story character`：角色、目標、秘密。
+- `/card story three`：人、地、事。
+- `/card story full`：人、地、物、事、衝突、氣氛。
+- `/card story character`：人、人物特徵、目標、秘密。
 - `/card story hook`：事件、衝突、秘密。
-- `/card story custom`：自訂八個類別各抽幾張。
+- `/card story scene` 或 `/card story custom`：分別設定人、人物特徵、事、時、地、物、衝突、氣氛、目標、秘密的張數；至少一類大於 0。
 - 每個抽牌指令可選內建、自訂或混合牌庫；在一般文字頻道使用時會自動建立故事討論串。
-- 具備「管理伺服器」權限者可用 `add`、`delete`、`import` 管理自訂卡；`list`、`export` 可查看及匯出。
+- 具備「管理伺服器」權限者可用 `add`、`delete`、`import` 管理自訂卡；匯入支援 JSON 檔或指定分類的多行文字，`list`、`export` 可查看及匯出。
 
 ### Emoji 神諭
 
-- `/card oracle one`：單張訊息。
-- `/card oracle three`：現在、需要注意、建議。
-- `/card oracle custom`：自訂抽 1～10 張。
+- `/card oracle draw source:<來源> count:<1～10>`：從指定來源等機率抽取，同一次不重複。
+- 正常抽牌回覆只包含 Emoji／自訂表符，不加名稱、編號、牌位、分類、關鍵字、牌義或解讀。
 - 自訂牌庫只接受目前伺服器自己的 Discord 自訂 Emoji，不能把別服 Emoji 加進來；被刪除的 Emoji 抽牌時會自動略過。
 - 具備「管理伺服器」權限者可用 `add`、`delete`、`import` 管理自訂卡；`list`、`export` 可查看及匯出。
 
