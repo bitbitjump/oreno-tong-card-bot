@@ -1984,16 +1984,30 @@ class CardsCog(commands.Cog):
         )
         await interaction.response.send_message(f"已匯入 {count} 張故事卡。", ephemeral=True)
 
-    @oracle.command(name="draw", description="等機率抽取 1～10 張 Emoji／表符")
-    @app_commands.choices(source=SOURCE_CHOICES)
+    @oracle.command(name="draw", description="針對問題等機率抽取 1～10 張 Emoji／表符")
+    @app_commands.choices(source=SOURCE_CHOICES, location=TAROT_LOCATION_CHOICES)
     @app_commands.guild_only()
     async def oracle_draw(
         self,
         interaction: discord.Interaction,
         source: app_commands.Choice[str],
+        location: app_commands.Choice[str],
+        question: app_commands.Range[str, 1, 300],
         count: app_commands.Range[int, 1, 10] = 1,
     ) -> None:
-        await self._draw_oracle(interaction, count, source.value)
+        normalized_question = question.strip()
+        if not normalized_question:
+            await interaction.response.send_message(
+                "請輸入問題。", ephemeral=True
+            )
+            return
+        await self._draw_oracle(
+            interaction,
+            count,
+            source.value,
+            location.value,
+            normalized_question,
+        )
 
     @oracle.command(name="add", description="加入本伺服器自己的自訂 Emoji 神諭卡（管理員）")
     @app_commands.guild_only()
@@ -3662,6 +3676,8 @@ class CardsCog(commands.Cog):
         interaction: discord.Interaction,
         count: int,
         source: str,
+        location: str,
+        question: str,
     ) -> None:
         assert interaction.guild_id is not None
         assert interaction.guild is not None
@@ -3687,8 +3703,47 @@ class CardsCog(commands.Cog):
             else:
                 assert isinstance(card, OracleRecord)
                 output.append(str(valid_emojis[card.emoji_id]))
-        # Normal oracle replies intentionally contain nothing except the cards.
-        await interaction.response.send_message(" ".join(output))
+        content = f"**問題**\n{question}\n\n{' '.join(output)}"
+        allowed_mentions = discord.AllowedMentions.none()
+        if location == "channel":
+            await interaction.response.send_message(
+                content,
+                allowed_mentions=allowed_mentions,
+            )
+            return
+
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "請在一般文字頻道選擇私人討論串。", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        thread: discord.Thread | None = None
+        try:
+            thread = await channel.create_thread(
+                name=f"Emoji 神諭｜{display_name(interaction.user)}",
+                type=discord.ChannelType.private_thread,
+                invitable=False,
+                auto_archive_duration=1440,
+                reason="建立私人 Emoji 神諭討論串",
+            )
+            await thread.add_user(interaction.user)
+            await thread.send(content, allowed_mentions=allowed_mentions)
+        except (discord.Forbidden, discord.HTTPException):
+            if thread is not None:
+                try:
+                    await thread.delete(reason="無法完成 Emoji 神諭私人討論串，清理空討論串")
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+            await interaction.followup.send(
+                "無法建立或邀請你進入私人討論串。請給我「建立私人討論串」與「在討論串中傳送訊息」權限。",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            f"Emoji 神諭已開在 {thread.mention}", ephemeral=True
+        )
 
     @staticmethod
     async def _require_content_admin(interaction: discord.Interaction) -> bool:
