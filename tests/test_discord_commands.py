@@ -99,11 +99,25 @@ class DiscordCommandStructureTest(unittest.TestCase):
             )
             self.assertEqual(
                 [command.name for command in cog.story.commands],
-                ["three", "full", "character", "hook", "custom", "add", "list", "delete", "export", "import"],
+                ["three", "full", "character", "hook", "scene", "custom", "add", "list", "delete", "export", "import"],
             )
             self.assertEqual(
                 [command.name for command in cog.oracle.commands],
-                ["one", "three", "custom", "add", "list", "delete", "export", "import"],
+                ["draw", "add", "list", "delete", "export", "import"],
+            )
+            self.assertEqual(
+                [parameter.name for parameter in cog.story_scene.parameters],
+                [
+                    "source", "person", "person_trait", "event", "time",
+                    "location", "object", "conflict", "mood", "goal", "secret",
+                ],
+            )
+            self.assertEqual(
+                [parameter.name for parameter in cog.oracle_draw.parameters],
+                ["source", "count"],
+            )
+            self.assertEqual(
+                [parameter.name for parameter in cog.oracle_add.parameters], ["emoji"]
             )
             self.assertEqual([command.name for command in cog.tarot.commands], ["create"])
             self.assertEqual([command.name for command in cog.poker_99.commands], ["create"])
@@ -198,6 +212,8 @@ class DiscordCommandStructureTest(unittest.TestCase):
         bot = CardPartyBot()
         try:
             self.assertNotIn("🃏", bot.INTRODUCTION)
+            self.assertIn("\n- `/card poker`", bot.INTRODUCTION)
+            self.assertIn("\n- `/card oracle`", bot.INTRODUCTION)
             bot_user = SimpleNamespace(id=123)
             bot._connection.user = bot_user
             bot.process_commands = AsyncMock()
