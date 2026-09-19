@@ -16,7 +16,6 @@ from discord.ext import commands
 from .bluff import BluffGame, claim_text
 from .cards import RANK_TEXT, cards_text
 from .content_cards import (
-    ORACLE_CATEGORY_NAMES,
     STORY_CATEGORY_NAMES,
     STORY_PRESETS,
     OracleCard,
@@ -49,16 +48,12 @@ from .uno import COLOR_NAMES, COLORS, MODE_NAMES, SYMBOL_NAMES, UnoCard, UnoGame
 
 SOURCE_CHOICES = [
     app_commands.Choice(name="內建牌庫", value="built_in"),
-    app_commands.Choice(name="伺服器自訂牌庫", value="custom"),
+    app_commands.Choice(name="伺服器自訂牌庫", value="guild_custom"),
     app_commands.Choice(name="混合牌庫", value="mixed"),
 ]
 STORY_CATEGORY_CHOICES = [
     app_commands.Choice(name=name, value=value)
     for value, name in STORY_CATEGORY_NAMES.items()
-]
-ORACLE_CATEGORY_CHOICES = [
-    app_commands.Choice(name=name, value=value)
-    for value, name in ORACLE_CATEGORY_NAMES.items()
 ]
 LOCATION_CHOICES = [
     app_commands.Choice(name="目前頻道", value="channel"),
@@ -1774,7 +1769,7 @@ class CardsCog(commands.Cog):
             interaction, spread, location.value, reversals, major_only, question
         )
 
-    @story.command(name="three", description="抽角色、地點、事件各一張")
+    @story.command(name="three", description="抽人、地、事各一張")
     @app_commands.choices(source=SOURCE_CHOICES)
     @app_commands.guild_only()
     async def story_three(
@@ -1790,7 +1785,7 @@ class CardsCog(commands.Cog):
     ) -> None:
         await self._draw_story_preset(interaction, "full", source.value)
 
-    @story.command(name="character", description="抽角色、目標、秘密各一張")
+    @story.command(name="character", description="抽人物、特徵、目標、秘密各一張")
     @app_commands.choices(source=SOURCE_CHOICES)
     @app_commands.guild_only()
     async def story_character(
@@ -1806,26 +1801,53 @@ class CardsCog(commands.Cog):
     ) -> None:
         await self._draw_story_preset(interaction, "hook", source.value)
 
-    @story.command(name="custom", description="自訂每個故事類別要抽幾張")
+    @story.command(name="scene", description="場景模式：自由設定十種故事卡的張數")
     @app_commands.choices(source=SOURCE_CHOICES)
     @app_commands.guild_only()
-    async def story_custom(
+    async def story_scene(
         self,
         interaction: discord.Interaction,
         source: app_commands.Choice[str],
-        character: app_commands.Range[int, 0, 10] = 0,
+        person: app_commands.Range[int, 0, 10] = 0,
+        person_trait: app_commands.Range[int, 0, 10] = 0,
+        event: app_commands.Range[int, 0, 10] = 0,
+        time: app_commands.Range[int, 0, 10] = 0,
         location: app_commands.Range[int, 0, 10] = 0,
         object: app_commands.Range[int, 0, 10] = 0,
-        event: app_commands.Range[int, 0, 10] = 0,
         conflict: app_commands.Range[int, 0, 10] = 0,
         mood: app_commands.Range[int, 0, 10] = 0,
         goal: app_commands.Range[int, 0, 10] = 0,
         secret: app_commands.Range[int, 0, 10] = 0,
     ) -> None:
         counts = {
-            "character": character, "location": location, "object": object,
-            "event": event, "conflict": conflict, "mood": mood,
-            "goal": goal, "secret": secret,
+            "person": person, "person_trait": person_trait, "event": event,
+            "time": time, "location": location, "object": object,
+            "conflict": conflict, "mood": mood, "goal": goal, "secret": secret,
+        }
+        await self._draw_story(interaction, "場景模式", counts, source.value)
+
+    @story.command(name="custom", description="自訂十種故事卡的抽取張數")
+    @app_commands.choices(source=SOURCE_CHOICES)
+    @app_commands.guild_only()
+    async def story_custom(
+        self,
+        interaction: discord.Interaction,
+        source: app_commands.Choice[str],
+        person: app_commands.Range[int, 0, 10] = 0,
+        person_trait: app_commands.Range[int, 0, 10] = 0,
+        event: app_commands.Range[int, 0, 10] = 0,
+        time: app_commands.Range[int, 0, 10] = 0,
+        location: app_commands.Range[int, 0, 10] = 0,
+        object: app_commands.Range[int, 0, 10] = 0,
+        conflict: app_commands.Range[int, 0, 10] = 0,
+        mood: app_commands.Range[int, 0, 10] = 0,
+        goal: app_commands.Range[int, 0, 10] = 0,
+        secret: app_commands.Range[int, 0, 10] = 0,
+    ) -> None:
+        counts = {
+            "person": person, "person_trait": person_trait, "event": event,
+            "time": time, "location": location, "object": object,
+            "conflict": conflict, "mood": mood, "goal": goal, "secret": secret,
         }
         await self._draw_story(interaction, "自訂故事包", counts, source.value)
 
@@ -1891,25 +1913,68 @@ class CardsCog(commands.Cog):
         ]
         await self._send_json(interaction, payload, "story_cards.json")
 
-    @story.command(name="import", description="匯入 JSON 自訂故事牌庫（管理員）")
+    @story.command(name="import", description="以 JSON 檔或多行文字匯入故事牌庫（管理員）")
+    @app_commands.choices(category=STORY_CATEGORY_CHOICES)
     @app_commands.guild_only()
     async def story_import(
-        self, interaction: discord.Interaction, file: discord.Attachment
+        self,
+        interaction: discord.Interaction,
+        file: discord.Attachment | None = None,
+        category: app_commands.Choice[str] | None = None,
+        text: app_commands.Range[str, 1, 4000] | None = None,
     ) -> None:
         if not await self._require_content_admin(interaction):
             return
         try:
-            payload = json.loads((await file.read()).decode("utf-8-sig"))
-            cards = [
-                (str(item["category"]), str(item["content"]).strip()) for item in payload
-            ]
+            if (file is None) == (text is None):
+                raise ValueError
+            cards: list[tuple[str, str]] = []
+            aliases = {
+                **{name: name for name in STORY_CATEGORY_NAMES},
+                "people": "person", "persons": "person", "characters": "person",
+                "persontrait": "person_trait", "persontraits": "person_trait",
+                "person_traits": "person_trait", "events": "event", "times": "time",
+                "locations": "location", "objects": "object", "conflicts": "conflict",
+                "moods": "mood", "goals": "goal", "secrets": "secret",
+            }
+            if file is not None:
+                payload = json.loads((await file.read()).decode("utf-8-sig"))
+                if isinstance(payload, list):
+                    cards = [
+                        (aliases[str(item["category"]).lower()], str(item["content"]).strip())
+                        for item in payload
+                    ]
+                elif isinstance(payload, dict):
+                    for raw_category, values in payload.items():
+                        key = aliases.get(str(raw_category).lower())
+                        if key is None or not isinstance(values, list):
+                            raise ValueError
+                        cards.extend((key, str(value).strip()) for value in values)
+                else:
+                    raise ValueError
+            else:
+                assert text is not None
+                lines = [line.strip() for line in text.splitlines() if line.strip()]
+                selected = category.value if category else None
+                if lines and lines[0].lower().startswith("category:"):
+                    header = lines.pop(0).split(":", 1)[1].strip().lower()
+                    header_aliases = {
+                        "person": "person", "persontrait": "person_trait",
+                        "person_trait": "person_trait", "event": "event", "time": "time",
+                        "location": "location", "object": "object", "conflict": "conflict",
+                        "mood": "mood", "goal": "goal", "secret": "secret",
+                    }
+                    selected = header_aliases.get(header)
+                if selected is None:
+                    raise ValueError
+                cards = [(selected, line) for line in lines]
             if not cards or len(cards) > 500:
                 raise ValueError
             if any(category not in STORY_CATEGORY_NAMES or not content for category, content in cards):
                 raise ValueError
         except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
             await interaction.response.send_message(
-                "檔案格式不正確；需要最多 500 筆 `category`、`content` 的 JSON 陣列。",
+                "格式不正確。請只提供一個 JSON 檔，或選分類後貼上多行文字；一次最多 500 張。",
                 ephemeral=True,
             )
             return
@@ -1919,54 +1984,28 @@ class CardsCog(commands.Cog):
         )
         await interaction.response.send_message(f"已匯入 {count} 張故事卡。", ephemeral=True)
 
-    @oracle.command(name="one", description="抽一張 Emoji 神諭卡")
+    @oracle.command(name="draw", description="等機率抽取 1～10 張 Emoji／表符")
     @app_commands.choices(source=SOURCE_CHOICES)
     @app_commands.guild_only()
-    async def oracle_one(
-        self, interaction: discord.Interaction, source: app_commands.Choice[str]
-    ) -> None:
-        await self._draw_oracle(interaction, 1, source.value, ("此刻的訊息",))
-
-    @oracle.command(name="three", description="抽現在、注意、建議三張 Emoji 神諭卡")
-    @app_commands.choices(source=SOURCE_CHOICES)
-    @app_commands.guild_only()
-    async def oracle_three(
-        self, interaction: discord.Interaction, source: app_commands.Choice[str]
-    ) -> None:
-        await self._draw_oracle(interaction, 3, source.value, ("現在", "需要注意", "建議"))
-
-    @oracle.command(name="custom", description="自訂抽 1～10 張 Emoji 神諭卡")
-    @app_commands.choices(source=SOURCE_CHOICES)
-    @app_commands.guild_only()
-    async def oracle_custom(
+    async def oracle_draw(
         self,
         interaction: discord.Interaction,
-        count: app_commands.Range[int, 1, 10],
         source: app_commands.Choice[str],
+        count: app_commands.Range[int, 1, 10] = 1,
     ) -> None:
-        await self._draw_oracle(
-            interaction, count, source.value, tuple(f"第 {index} 張" for index in range(1, count + 1))
-        )
+        await self._draw_oracle(interaction, count, source.value)
 
     @oracle.command(name="add", description="加入本伺服器自己的自訂 Emoji 神諭卡（管理員）")
-    @app_commands.choices(category=ORACLE_CATEGORY_CHOICES)
     @app_commands.guild_only()
     async def oracle_add(
         self,
         interaction: discord.Interaction,
         emoji: str,
-        display_name: app_commands.Range[str, 1, 80],
-        keywords: app_commands.Range[str, 1, 300],
-        category: app_commands.Choice[str],
     ) -> None:
         if not await self._require_content_admin(interaction):
             return
         guild_emoji = await self._owned_emoji(interaction, emoji)
         if guild_emoji is None:
-            return
-        parsed_keywords = tuple(item.strip() for item in re.split(r"[,，、]", keywords) if item.strip())
-        if not 1 <= len(parsed_keywords) <= 10:
-            await interaction.response.send_message("關鍵字請填 1～10 個，並以逗號分隔。", ephemeral=True)
             return
         assert interaction.guild_id is not None
         card_id = self.content_store.add_oracle(
@@ -1974,13 +2013,10 @@ class CardsCog(commands.Cog):
             guild_emoji.id,
             guild_emoji.name,
             guild_emoji.animated,
-            display_name.strip(),
-            category.value,
-            parsed_keywords,
             interaction.user.id,
         )
         await interaction.response.send_message(
-            f"已儲存神諭卡 #{card_id}：{guild_emoji} {display_name.strip()}", ephemeral=True
+            f"已儲存神諭卡 #{card_id}：{guild_emoji}", ephemeral=True
         )
 
     @oracle.command(name="list", description="列出本伺服器的自訂 Emoji 神諭卡")
@@ -1992,7 +2028,7 @@ class CardsCog(commands.Cog):
             await interaction.response.send_message("這個伺服器還沒有自訂 Emoji 神諭卡。", ephemeral=True)
             return
         text = "\n".join(
-            f"#{item.id} {item.emoji} {item.display_name}｜{ORACLE_CATEGORY_NAMES.get(item.category, item.category)}｜{'、'.join(item.keywords)}"
+            f"#{item.id} {item.emoji}（由 <@{item.created_by}> 加入）"
             for item in records
         )
         await self._send_text_or_file(interaction, "自訂 Emoji 神諭卡", text, "oracle_cards.txt")
@@ -2016,9 +2052,9 @@ class CardsCog(commands.Cog):
         payload = [
             {
                 "emoji": item.emoji,
-                "display_name": item.display_name,
-                "category": item.category,
-                "keywords": list(item.keywords),
+                "emoji_id": item.emoji_id,
+                "emoji_name": item.emoji_name,
+                "animated": item.animated,
             }
             for item in records
         ]
@@ -2042,20 +2078,19 @@ class CardsCog(commands.Cog):
         skipped = 0
         for item in payload:
             try:
-                emoji_text = str(item["emoji"])
-                display = str(item["display_name"]).strip()
-                category = str(item.get("category", "custom"))
-                keyword_values = item["keywords"]
-                words = tuple(str(word).strip() for word in keyword_values if str(word).strip())
-                if not display or category not in ORACLE_CATEGORY_NAMES or not 1 <= len(words) <= 10:
+                if not isinstance(item, dict) or {
+                    "display_name", "category", "keywords", "element",
+                    "adjectives", "meaning",
+                } & item.keys():
                     raise ValueError
+                emoji_text = str(item["emoji"])
                 guild_emoji = await self._find_owned_emoji(interaction, emoji_text)
                 if guild_emoji is None:
                     raise ValueError
                 assert interaction.guild_id is not None
                 self.content_store.add_oracle(
                     interaction.guild_id, guild_emoji.id, guild_emoji.name,
-                    guild_emoji.animated, display, category, words, interaction.user.id,
+                    guild_emoji.animated, interaction.user.id,
                 )
                 imported += 1
             except (KeyError, TypeError, ValueError):
@@ -3627,44 +3662,33 @@ class CardsCog(commands.Cog):
         interaction: discord.Interaction,
         count: int,
         source: str,
-        positions: tuple[str, ...],
     ) -> None:
         assert interaction.guild_id is not None
         assert interaction.guild is not None
         records = self.content_store.list_oracle(interaction.guild_id)
-        valid_ids = {emoji.id for emoji in interaction.guild.emojis}
-        custom = [record for record in records if record.emoji_id in valid_ids]
-        if records and any(record.emoji_id not in valid_ids for record in records):
+        valid_emojis = {emoji.id: emoji for emoji in interaction.guild.emojis}
+        custom = [record for record in records if record.emoji_id in valid_emojis]
+        if records and any(record.emoji_id not in valid_emojis for record in records):
             try:
                 fetched = await interaction.guild.fetch_emojis()
-                valid_ids = {emoji.id for emoji in fetched}
-                custom = [record for record in records if record.emoji_id in valid_ids]
+                valid_emojis = {emoji.id: emoji for emoji in fetched}
+                custom = [record for record in records if record.emoji_id in valid_emojis]
             except (discord.Forbidden, discord.HTTPException):
-                custom = []
+                pass
         try:
             drawn = draw_oracle_cards(count, source, custom)
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
-        embed = discord.Embed(title="Emoji 神諭", color=0xF1C40F)
-        for position, card in zip(positions, drawn, strict=True):
+        output: list[str] = []
+        for card in drawn:
             if isinstance(card, OracleCard):
-                emoji, name, category, keywords = (
-                    card.emoji, card.name, card.category, card.keywords
-                )
+                output.append(card.emoji)
             else:
                 assert isinstance(card, OracleRecord)
-                emoji, name, category, keywords = (
-                    card.emoji, card.display_name, card.category, card.keywords
-                )
-            category_name = ORACLE_CATEGORY_NAMES.get(category, category)
-            embed.add_field(
-                name=position,
-                value=f"{emoji} **{name}**（{category_name}）\n{'、'.join(keywords)}",
-                inline=False,
-            )
-        embed.set_footer(text="牌義是靈感提示，不代表預測或保證")
-        await interaction.response.send_message(embed=embed)
+                output.append(str(valid_emojis[card.emoji_id]))
+        # Normal oracle replies intentionally contain nothing except the cards.
+        await interaction.response.send_message(" ".join(output))
 
     @staticmethod
     async def _require_content_admin(interaction: discord.Interaction) -> bool:
@@ -4760,10 +4784,13 @@ class CardsCog(commands.Cog):
 class CardPartyBot(commands.Bot):
     INTRODUCTION = (
         "嗨！我是 Oreno Tong，我目前在線上。\n"
-        "使用 `/card poker` 可以快速建立撲克牌局，`/card uno` 可以建立 UNO，"
-        "`/card werewolf` 可以建立狼人殺，"
-        "`/card tarot` 可以建立塔羅牌局，"
-        "`/card story` 可以抽故事靈感，`/card oracle` 可以抽 Emoji 神諭。"
+        "可使用的功能：\n"
+        "- `/card poker`：建立撲克牌局\n"
+        "- `/card uno`：建立 UNO 牌局\n"
+        "- `/card werewolf`：建立狼人殺\n"
+        "- `/card tarot`：建立塔羅牌局\n"
+        "- `/card story`：抽取故事靈感\n"
+        "- `/card oracle`：抽取 Emoji／表符"
     )
 
     def __init__(self) -> None:
