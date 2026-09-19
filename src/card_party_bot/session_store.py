@@ -104,6 +104,7 @@ def serialize_game(game: CardGame | UnoGame) -> tuple[str, dict[str, Any]]:
             "wdf_had_color": game.wdf_had_color,
             "uno_candidate_id": game.uno_candidate_id,
             "uno_declared": game.uno_declared,
+            "false_uno_caller_id": game.false_uno_caller_id,
             "drawn_card_uid": game.drawn_card_uid,
             "needs_initial_color": game.needs_initial_color,
             "winner_id": game.winner_id,
@@ -224,6 +225,7 @@ def deserialize_game(game_type: str, state: dict[str, Any]) -> CardGame | UnoGam
         game.wdf_had_color = state["wdf_had_color"]
         game.uno_candidate_id = state["uno_candidate_id"]
         game.uno_declared = bool(state["uno_declared"])
+        game.false_uno_caller_id = state.get("false_uno_caller_id")
         game.drawn_card_uid = state["drawn_card_uid"]
         game.needs_initial_color = bool(state["needs_initial_color"])
         game.winner_id = state["winner_id"]
@@ -562,12 +564,21 @@ class SessionStore:
                     PRIMARY KEY (channel_id, loser_id)
                 )
                 """
+        closed_thread_sql = """
+                CREATE TABLE IF NOT EXISTS closed_game_threads (
+                    channel_id BIGINT PRIMARY KEY,
+                    guild_id BIGINT NOT NULL,
+                    owner_id BIGINT NOT NULL,
+                    closed_at TEXT NOT NULL
+                )
+                """
         with self._connection() as connection:
             connection.execute(table_sql)
             connection.execute(index_sql)
             connection.execute(module_sql)
             connection.execute(admin_sql)
             connection.execute(punishment_sql)
+            connection.execute(closed_thread_sql)
 
     def _sql(self, query: str) -> str:
         if self.uses_postgres:
@@ -779,6 +790,42 @@ class SessionStore:
         with self._connection() as connection:
             connection.execute(
                 self._sql("DELETE FROM game_sessions WHERE channel_id = ?"),
+                (channel_id,),
+            )
+
+    def remember_closed_thread(
+        self, channel_id: int, guild_id: int, owner_id: int
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                self._sql("""
+                INSERT INTO closed_game_threads
+                (channel_id, guild_id, owner_id, closed_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(channel_id) DO UPDATE SET
+                    guild_id = excluded.guild_id,
+                    owner_id = excluded.owner_id,
+                    closed_at = excluded.closed_at
+                """),
+                (channel_id, guild_id, owner_id, _now()),
+            )
+
+    def closed_thread_hosts(self) -> dict[int, int]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT channel_id, owner_id FROM closed_game_threads"
+            ).fetchall()
+        return {
+            int(row["channel_id"]): int(row["owner_id"])
+            for row in rows
+        }
+
+    def forget_closed_thread(self, channel_id: int) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                self._sql(
+                    "DELETE FROM closed_game_threads WHERE channel_id = ?"
+                ),
                 (channel_id,),
             )
 

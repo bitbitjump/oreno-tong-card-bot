@@ -1201,12 +1201,12 @@ class CardsCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.tables: dict[int, TableSession] = {}
-        self.closed_thread_hosts: dict[int, int] = {}
         self.tarot_sessions: dict[int, TarotTableSession] = {}
         self.werewolf_sessions: dict[int, WerewolfTableSession] = {}
         self._content_store: CardContentStore | None = None
         shared_store = getattr(bot, "session_store", None)
         self.session_store = shared_store if shared_store is not None else SessionStore()
+        self.closed_thread_hosts = self.session_store.closed_thread_hosts()
 
     @staticmethod
     def _raw_option(data: dict, name: str) -> str | None:
@@ -2181,6 +2181,15 @@ class CardsCog(commands.Cog):
                 ),
                 inline=False,
             )
+            embed.add_field(
+                name="共用的牌桌管理",
+                value=(
+                    "`/card flip` 可由目前牌桌的任一玩家立即中斷；"
+                    "`/card forget` 只會在牌局已結束或已掀桌後刪除機器人建立的討論串。"
+                    "Poker 群組內的 `flip`／`forget` 保留為別名。"
+                ),
+                inline=False,
+            )
         elif topic == "uno":
             embed.title = "UNO 模式與選項"
             embed.description = (
@@ -2217,7 +2226,17 @@ class CardsCog(commands.Cog):
                 name="Challenge 與 UNO",
                 value=(
                     "Challenge 用來質疑 Wild +4 是否違規；喊 UNO 與抓漏喊的罰抽張數由"
-                    "房主設定的 penalty 共用。"
+                    "房主設定的 penalty 共用。每次出牌都會公開該玩家的剩餘張數；"
+                    "要打出最後一張牌前，必須先按「UNO！」；手牌不是 1 張卻亂喊也能被抓漏喊。"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="共用的牌桌管理",
+                value=(
+                    "`/card flip` 可由目前 UNO 牌桌的任一玩家立即中斷；"
+                    "`/card forget` 只會在牌局已結束或已掀桌後刪除機器人建立的討論串。"
+                    "UNO 群組內的 `flip`／`forget` 保留為別名。"
                 ),
                 inline=False,
             )
@@ -2659,6 +2678,21 @@ class CardsCog(commands.Cog):
     async def close_command(self, interaction: discord.Interaction) -> None:
         await self.close_table(interaction, interaction.channel_id)
 
+    @card.command(name="flip", description="掀翻目前的 Poker 或 UNO 牌桌")
+    @app_commands.guild_only()
+    async def shared_flip_command(self, interaction: discord.Interaction) -> None:
+        await self.end_table(
+            interaction,
+            interaction.channel_id,
+            delete_thread=False,
+            flipped=True,
+        )
+
+    @card.command(name="forget", description="遊戲結束後刪除目前的遊戲討論串")
+    @app_commands.guild_only()
+    async def shared_forget_command(self, interaction: discord.Interaction) -> None:
+        await self.forget_thread(interaction, interaction.channel_id)
+
     async def join_table(self, interaction: discord.Interaction, channel_id: int | None) -> None:
         session = self._session(channel_id)
         if session is None:
@@ -2722,8 +2756,13 @@ class CardsCog(commands.Cog):
                 channel = interaction.channel
                 if channel is not None:
                     mentions = " ".join(f"<@{player.user_id}>" for player in session.game.players)
+                    confirm_command = (
+                        "/card uno confirm"
+                        if isinstance(session.game, UnoGame)
+                        else "/card poker confirm"
+                    )
                     await channel.send(
-                        f"{mentions}\n請按牌桌上的「確認參加」，或使用 `/card poker confirm`。",
+                        f"{mentions}\n請按牌桌上的「確認參加」，或使用 `{confirm_command}`。",
                         allowed_mentions=discord.AllowedMentions(users=True),
                     )
         except GameError as error:
@@ -2840,6 +2879,7 @@ class CardsCog(commands.Cog):
             return
         self.tables.pop(channel_id, None)
         self.closed_thread_hosts.pop(channel_id, None)
+        self.session_store.forget_closed_thread(channel_id)
         self.session_store.delete(channel_id)
 
     async def end_table(
@@ -2890,11 +2930,16 @@ class CardsCog(commands.Cog):
 
         if session.thread_id == channel_id:
             self.closed_thread_hosts[channel_id] = session.game.host_id
+            self.session_store.remember_closed_thread(
+                channel_id,
+                session.guild_id,
+                session.game.host_id,
+            )
         self.tables.pop(channel_id, None)
         self.session_store.delete(channel_id)
         self.session_store.clear_active_uno_punishments(channel_id)
         await self._unpin_order(session)
-        closed_text = "(╯°□°）╯︵ ┻━┻ 牌桌已被房主掀翻，遊戲立刻中斷。" if flipped else "牌桌已由房主關閉。"
+        closed_text = "(╯°□°）╯︵ ┻━┻ 牌桌已被玩家掀翻，遊戲立刻中斷。" if flipped else "牌桌已由房主關閉。"
         if interaction.message is not None:
             await interaction.response.edit_message(content=closed_text, embed=None, view=None)
         else:
@@ -3012,9 +3057,12 @@ class CardsCog(commands.Cog):
                 drawn, message = session.game.draw(interaction.user.id)
                 private = f"{message}\n你抽到：{uno_cards_text(drawn)}"
                 await interaction.response.send_message(private, ephemeral=True)
-                if interaction.channel is not None:
-                    await interaction.channel.send(message)
-                await self._after_action(session, channel_id, interaction.channel)
+                await self._refresh(session, channel_id)
+                await self._announce_turn(
+                    session,
+                    interaction.channel,
+                    prefix=message,
+                )
         except GameError as error:
             await self._error(interaction, str(error))
 
@@ -4938,7 +4986,12 @@ class CardsCog(commands.Cog):
         if isinstance(session.game, BigTwoGame):
             extra = "持有 ♣3，請先出牌。"
         elif isinstance(session.game, UnoGame):
-            extra = "請先選色。" if session.game.needs_initial_color else "請先出牌。"
+            top = session.game.top_card.label if session.game.top_card is not None else "尚無"
+            if session.game.needs_initial_color:
+                extra = f"起始牌：**{top}**。這是黑牌，請先選色。"
+            else:
+                color = COLOR_NAMES.get(session.game.current_color or "", "未定")
+                extra = f"起始牌：**{top}**（目前顏色：{color}），請先出牌。"
         elif isinstance(session.game, NinetyNineGame):
             extra = "請先出牌。"
         elif isinstance(session.game, (CheatGame, BluffGame)):
@@ -4960,6 +5013,8 @@ class CardsCog(commands.Cog):
         self,
         session: TableSession,
         channel: discord.abc.Messageable | None,
+        *,
+        prefix: str | None = None,
     ) -> None:
         if channel is None or session.game.phase is not Phase.PLAYING:
             return
@@ -4970,6 +5025,8 @@ class CardsCog(commands.Cog):
             if isinstance(session.game, (CheatGame, BluffGame))
             else "請抽牌。"
         )
+        if isinstance(session.game, UnoGame) and session.game.drawn_card_uid is not None:
+            action = "可打出剛抽到的牌，或保留該牌並結束回合。"
         if isinstance(session.game, BluffGame) and session.game.roulette_queue:
             action = "扣下扳機" if session.game.armed else "上膛"
             await channel.send(
@@ -4978,8 +5035,11 @@ class CardsCog(commands.Cog):
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
             return
+        turn_message = f"輪到 <@{session.game.current_player_id}>，{action}"
+        if prefix:
+            turn_message = f"{prefix}\n\n{turn_message}"
         await channel.send(
-            f"輪到 <@{session.game.current_player_id}>，{action}",
+            turn_message,
             view=TableView(self, session.message.channel.id) if session.message is not None else None,
             allowed_mentions=discord.AllowedMentions(users=True),
         )

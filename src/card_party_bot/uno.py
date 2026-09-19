@@ -104,6 +104,7 @@ class UnoGame:
     wdf_had_color: bool | None = None
     uno_candidate_id: int | None = None
     uno_declared: bool = False
+    false_uno_caller_id: int | None = None
     drawn_card_uid: str | None = None
     needs_initial_color: bool = False
     winner_id: int | None = None
@@ -285,6 +286,11 @@ class UnoGame:
         elif target_id is not None:
             raise GameError("這張牌不需要指定玩家。")
 
+        if len(self.hands[user_id]) == 1 and (
+            self.uno_candidate_id != user_id or not self.uno_declared
+        ):
+            raise GameError("打出最後一張牌前，請先按「UNO！」。")
+
         self._close_uno_window_for_action(user_id)
         if jump_in:
             self.turn_index = self._index_of(user_id)
@@ -354,6 +360,7 @@ class UnoGame:
             message += " 全員手牌依目前方向輪轉。"
         elif self.mode == "party" and first.symbol == "shuffle":
             message += " 所有手牌已重新洗牌並發完。"
+        message += f" {self.player_name(user_id)} 目前手上還有 {len(self.hands[user_id])} 張牌。"
         self.log.append(message)
         return message
 
@@ -366,6 +373,8 @@ class UnoGame:
         self._close_uno_window_for_action(user_id)
         amount = self.pending_draw_count or 1
         drawn = self._draw_cards(user_id, amount)
+        if self.uno_candidate_id == user_id and len(self.hands[user_id]) != 1:
+            self._clear_uno_window()
         if self.pending_draw_count:
             self.pending_draw_count = 0
             self.pending_draw_type = None
@@ -392,16 +401,42 @@ class UnoGame:
         return message
 
     def call_uno(self, user_id: int) -> str:
-        if self.uno_candidate_id != user_id or len(self.hand(user_id)) != 1:
-            raise GameError("你現在不符合喊 UNO 的條件。")
-        if self.uno_declared:
+        if self.phase is not Phase.PLAYING:
+            raise GameError("目前沒有進行中的 UNO 牌局。")
+        hand = self.hand(user_id)
+        if len(hand) != 1:
+            self.false_uno_caller_id = user_id
+            message = f"{self.player_name(user_id)} 喊了 UNO！"
+            self.log.append(message)
+            return message
+        if (
+            self.uno_candidate_id not in {None, user_id}
+            and user_id != self.current_player_id
+            and self.mode != "jump_in"
+        ):
+            raise GameError("還沒輪到你宣告 UNO。")
+        if self.uno_candidate_id == user_id and self.uno_declared:
             raise GameError("你已經喊過 UNO。")
+        self.false_uno_caller_id = None
+        self.uno_candidate_id = user_id
         self.uno_declared = True
         message = f"{self.player_name(user_id)} 喊了 UNO！"
         self.log.append(message)
         return message
 
     def catch_uno(self, user_id: int) -> tuple[int, str]:
+        if self.false_uno_caller_id is not None:
+            offender = self.false_uno_caller_id
+            if offender == user_id:
+                raise GameError("不能抓自己亂喊 UNO。")
+            self._draw_cards(offender, self.penalty)
+            self.false_uno_caller_id = None
+            message = (
+                f"{self.player_name(user_id)} 抓到 {self.player_name(offender)} 亂喊 UNO；"
+                f"後者罰抽 {self.penalty} 張。"
+            )
+            self.log.append(message)
+            return offender, message
         offender = self.uno_candidate_id
         if offender is None or self.uno_declared or len(self.hand(offender)) != 1:
             raise GameError("目前沒有人可以被抓漏喊 UNO。")
@@ -510,12 +545,20 @@ class UnoGame:
 
     def _close_uno_window_for_action(self, actor_id: int) -> None:
         del actor_id
+        self.false_uno_caller_id = None
         if self.uno_candidate_id is not None:
+            if (
+                self.uno_declared
+                and self.uno_candidate_id in self.hands
+                and len(self.hands[self.uno_candidate_id]) == 1
+            ):
+                return
             self._clear_uno_window()
 
     def _clear_uno_window(self) -> None:
         self.uno_candidate_id = None
         self.uno_declared = False
+        self.false_uno_caller_id = None
 
     def _clear_wdf(self) -> None:
         self.wdf_player_id = None
