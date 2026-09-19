@@ -124,8 +124,8 @@ Bot 啟動後會先註冊全域 `/card` 指令，並立即同步到已加入的�
 - 抽鬼牌輪到你時按 **抽一張**，或使用 `/card poker draw`，再選擇其中一個隱藏位置。若成功配成一對，頻道只會公開「已丟棄一對牌」，不公開點數或花色。
 - 開局順序公告及每次輪到新玩家的訊息都會附上該遊戲的操作按鈕，不必回頭尋找最初的牌桌訊息。
 - `/card poker table`：私下查看桌面狀態。
-- `/card poker flip`（掀翻牌桌）：任何已加入的玩家都能立刻中斷遊戲，但保留所在頻道或討論串。
-- `/card poker forget`（遺忘它吧）：只會在當前討論串沒有進行中的牌局時刪除；若還在遊玩，需先結束或「掀翻牌桌」。Bot 需要「管理討論串」權限。
+- `/card flip`（掀翻牌桌）：Poker 與 UNO 共用；任何已加入目前牌桌的玩家都能立刻中斷遊戲，但保留所在頻道或討論串。`/card poker flip` 與 `/card uno flip` 保留為別名。
+- `/card forget`（遺忘它吧）：Poker 與 UNO 共用；只會在當前討論串沒有進行中的牌局時刪除。若還在遊玩，需先結束或「掀翻牌桌」。Bot 需要「管理討論串」權限；房主資料會保存，Bot 重啟後仍可驗證。`/card poker forget` 與 `/card uno forget` 保留為別名。
 - `/card poker close`：房主關桌。
 
 ### 99
@@ -148,6 +148,7 @@ Bot 啟動後會先註冊全域 `/card` 指令，並立即同步到已加入的�
 - 直接入口：`/card uno_normal create`、`/card uno_jump_in create`、`/card uno_combo create`、`/card uno_party create`。
 - 2～10 人、每人 7 張、隨機順序；第一位出完手牌者立即獲勝，不使用 500 分制。
 - 以按鈕／選單操作出牌、抽牌、選色、喊 UNO、抓漏喊與 Wild +4 Challenge。
+- 每次出牌後會公開該玩家還剩幾張；打出最後一張前必須先按「UNO！」，手牌不是 1 張卻亂喊也能被其他玩家抓漏喊。
 - Party 固定包含 7 指定交換、0 依方向輪轉、Wild Shuffle Hands，以及剩餘手牌最多者作為唯一懲罰對象。
 - 牌局、Challenge、待抽張數與 UNO 狀態會保存；Bot 重啟後可接續。
 
