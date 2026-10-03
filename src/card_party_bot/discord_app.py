@@ -6998,25 +6998,46 @@ class CardPartyBot(commands.Bot):
         self.interaction_server: InteractionServer | None = None
 
     async def setup_hook(self) -> None:
-        cog = CardsCog(self)
-        await self.add_cog(cog)
-        restored = cog.restore_sessions()
-        if restored:
-            print(f"Restored {restored} saved card session(s).")
+        existing = self.get_cog("CardsCog")
+        if isinstance(existing, CardsCog):
+            cog = existing
+        else:
+            cog = CardsCog(self)
+            await self.add_cog(cog)
+            restored = cog.restore_sessions()
+            if restored:
+                print(f"Restored {restored} saved card session(s).")
+        await self.ensure_interaction_server()
         # Global registration makes commands available when other people invite the bot.
         await self.tree.sync()
+
+    async def ensure_interaction_server(
+        self, *, lookup_public_key: bool = True
+    ) -> bool:
+        """Start the HTTP wake/interaction server once, even before Gateway login."""
+
+        if self.interaction_server is not None:
+            return True
         http_enabled = os.getenv("ENABLE_HTTP_INTERACTIONS", "1").lower() not in {
             "0", "false", "no", "off",
         }
-        if http_enabled:
-            public_key = os.getenv("DISCORD_PUBLIC_KEY", "").strip()
-            if not public_key:
-                public_key = (await self.application_info()).verify_key
-            self.interaction_server = InteractionServer(self, public_key)
-            host = os.getenv("INTERACTIONS_HOST", "0.0.0.0")
-            port = int(os.getenv("PORT", os.getenv("INTERACTIONS_PORT", "8080")))
-            await self.interaction_server.start(host, port)
-            print(f"HTTP interactions listening on {host}:{port}/interactions")
+        if not http_enabled:
+            return False
+        public_key = os.getenv("DISCORD_PUBLIC_KEY", "").strip()
+        if not public_key and lookup_public_key:
+            public_key = str((await self.application_info()).verify_key)
+        if not public_key:
+            print(
+                "DISCORD_PUBLIC_KEY 尚未設定；等 Gateway 登入後再啟動 HTTP interactions。"
+            )
+            return False
+        server = InteractionServer(self, public_key)
+        host = os.getenv("INTERACTIONS_HOST", "0.0.0.0")
+        port = int(os.getenv("PORT", os.getenv("INTERACTIONS_PORT", "8080")))
+        await server.start(host, port)
+        self.interaction_server = server
+        print(f"HTTP interactions listening on {host}:{port}/interactions")
+        return True
 
     async def on_ready(self) -> None:
         assert self.user is not None
