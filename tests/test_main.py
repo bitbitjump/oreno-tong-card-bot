@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import discord
 
@@ -17,6 +17,7 @@ def rate_limit_error() -> discord.HTTPException:
 class StartupTest(unittest.IsolatedAsyncioTestCase):
     async def test_rate_limited_gateway_retries_without_stopping_http_server(self) -> None:
         bot = AsyncMock()
+        bot.http.clear = Mock()
         bot.start = AsyncMock(side_effect=[rate_limit_error(), None])
 
         with unittest.mock.patch("asyncio.sleep", AsyncMock()) as sleep:
@@ -32,6 +33,8 @@ class StartupTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bot.start.await_count, 2)
         bot.http.close.assert_awaited_once()
+        bot.http.clear.assert_called_once()
+        self.assertIs(bot.http.connector, discord.utils.MISSING)
         sleep.assert_awaited_once_with(2)
         bot.close.assert_awaited_once()
 

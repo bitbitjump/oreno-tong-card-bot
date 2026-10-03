@@ -32,7 +32,11 @@ async def run_bot(
                     raise
                 # A failed login happens before discord.py enters its normal
                 # client context, so close the temporary HTTP session ourselves.
+                # Its session owns the TCP connector; reset both so static_login
+                # can create a fully fresh pair on the next attempt.
                 await client.http.close()
+                client.http.connector = discord.utils.MISSING
+                client.http.clear()
                 print(
                     "Discord 暫時限制登入；網站保持在線，"
                     f"{backoff:.0f} 秒後重試 Gateway。"
