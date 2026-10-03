@@ -47,6 +47,10 @@ class DiscordCommandStructureTest(unittest.TestCase):
             command=SimpleNamespace(qualified_name="card uno_party create"), data={}
         )
         self.assertEqual(CardsCog._module_for_interaction(uno), "uno")
+        godfield = SimpleNamespace(
+            command=SimpleNamespace(qualified_name="card godfield create"), data={}
+        )
+        self.assertEqual(CardsCog._module_for_interaction(godfield), "godfield")
         self.assertIsNone(CardsCog._module_for_interaction(help_command))
 
     def test_disabled_module_rejects_new_game_ephemerally(self) -> None:
@@ -84,7 +88,7 @@ class DiscordCommandStructureTest(unittest.TestCase):
                     "tarot", "tarot_rws_daily", "tarot_rws_single",
                     "tarot_rws_three", "tarot_rws_relationship",
                     "tarot_rws_celtic", "tarot_rws_custom", "story", "oracle",
-                    "settings", "flip", "forget",
+                    "godfield", "settings", "flip", "forget",
                 ],
             )
             self.assertEqual(
@@ -99,8 +103,6 @@ class DiscordCommandStructureTest(unittest.TestCase):
                     "hand",
                     "draw",
                     "table",
-                    "flip",
-                    "forget",
                     "close",
                     "help",
                 ],
@@ -113,6 +115,12 @@ class DiscordCommandStructureTest(unittest.TestCase):
                 [command.name for command in cog.oracle.commands],
                 ["draw", "add", "list", "delete", "export", "import", "help"],
             )
+            self.assertEqual(
+                [command.name for command in cog.godfield.commands],
+                ["create", "help", "card", "table", "hand", "close"],
+            )
+            self.assertNotIn("flip", [command.name for command in cog.uno.commands])
+            self.assertNotIn("forget", [command.name for command in cog.uno.commands])
             self.assertEqual(
                 [parameter.name for parameter in cog.story_scene.parameters],
                 [
@@ -136,7 +144,7 @@ class DiscordCommandStructureTest(unittest.TestCase):
                 [command.name for command in cog.uno.commands],
                 [
                     "create", "create-thread", "join", "leave", "start",
-                    "confirm", "hand", "table", "flip", "forget", "close", "help",
+                    "confirm", "hand", "table", "close", "help",
                 ],
             )
             for group in (cog.uno_normal, cog.uno_jump_in, cog.uno_combo, cog.uno_party):

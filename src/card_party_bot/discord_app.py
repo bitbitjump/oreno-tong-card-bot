@@ -33,6 +33,17 @@ from .games import (
     OldMaidGame,
     Phase,
 )
+from .godfield import (
+    DEFAULT_END_TURN,
+    GodfieldCard,
+    GodfieldCardInstance,
+    GodfieldError,
+    GodfieldGame,
+    GodfieldPhase,
+    ability_text,
+    can_defend,
+    catalog_cards,
+)
 from .guild_modules import MODULE_BY_KEY
 from .interaction_server import InteractionServer
 from .session_store import (
@@ -107,6 +118,18 @@ class WerewolfTableSession:
     private_thread_ids: dict[int, int] = field(default_factory=dict)
     wolf_thread_id: int | None = None
     morgue_thread_id: int | None = None
+    confirming: bool = False
+    ready_ids: set[int] = field(default_factory=set)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass(slots=True)
+class GodfieldTableSession:
+    game: GodfieldGame
+    guild_id: int = 0
+    message: discord.Message | discord.PartialMessage | None = None
+    message_id: int | None = None
+    thread_id: int | None = None
     confirming: bool = False
     ready_ids: set[int] = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1155,6 +1178,905 @@ class WerewolfMainView(discord.ui.View):
         await self.cog.end_werewolf(interaction, self.main_thread_id)
 
 
+def godfield_card_summary(card: GodfieldCard) -> str:
+    parts = [{
+        "weapons": "武器",
+        "armor": "防具",
+        "sundries": "雜貨",
+        "miracles": "奇蹟",
+        "trade": "交易",
+        "guardians": "守護神",
+        "phenomena": "超常現象",
+        "devils": "惡魔",
+    }.get(card.category, card.category)]
+    if card.attack is not None:
+        prefix = "+" if card.is_plus_attack else ""
+        hit = f"／命中 {card.hit_rate}%" if card.hit_rate else ""
+        parts.append(f"{prefix}攻擊 {card.attack}{hit}")
+    if card.defense is not None:
+        parts.append(f"防禦 {card.defense}")
+    if card.mp_cost is not None:
+        parts.append(f"MP {card.mp_cost}")
+    if card.element:
+        parts.append(f"屬性 {card.element}")
+    effect = ability_text(card)
+    if effect:
+        parts.append(effect)
+    return "｜".join(parts)
+
+
+async def require_current_godfield_component(
+    cog: "CardsCog",
+    interaction: discord.Interaction,
+    channel_id: int,
+    version: int,
+) -> bool:
+    session = cog.godfield_sessions.get(channel_id)
+    if session is None or session.game.version != version:
+        await interaction.response.send_message(
+            "這是舊回合的操作介面，請重新開啟最新牌桌。",
+            ephemeral=True,
+        )
+        return False
+    return True
+
+
+class GodfieldImageSelect(discord.ui.Select):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        instances: list[GodfieldCardInstance],
+        page: int,
+    ) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        game = cog.godfield_sessions[channel_id].game
+        self.version = game.version
+        options = []
+        for instance in instances:
+            card = game.visible_definition(user_id, instance)
+            options.append(
+                discord.SelectOption(
+                    label=card.name_zh_hant[:100],
+                    value=instance.uid,
+                    description=godfield_card_summary(card)[:100],
+                )
+            )
+        super().__init__(
+            placeholder=f"選一張查看完整牌圖（第 {page} 頁）",
+            options=options,
+            row=page - 1,
+            custom_id=f"card:godfield:{channel_id}:{self.version}:image:{page}",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的手牌選單。", ephemeral=True)
+            return
+        session = self.cog.godfield_sessions.get(self.channel_id)
+        if session is None:
+            await interaction.response.send_message("牌局已不存在。", ephemeral=True)
+            return
+        try:
+            instance = next(
+                item
+                for item in session.game.usable_cards(self.user_id)
+                if item.uid == self.values[0]
+            )
+        except StopIteration:
+            await interaction.response.send_message("這張牌已不在你的手上。", ephemeral=True)
+            return
+        card = session.game.visible_definition(self.user_id, instance)
+        embed = discord.Embed(
+            title=card.name_zh_hant,
+            description=f"日文：{card.name_ja}\n{godfield_card_summary(card)}",
+            color=discord.Color.gold(),
+        )
+        filename = f"godfield-{card.image_name}.webp"
+        embed.set_image(url=f"attachment://{filename}")
+        await interaction.response.send_message(
+            embed=embed,
+            file=discord.File(str(card.image_file), filename=filename),
+            ephemeral=True,
+        )
+
+
+class GodfieldHandView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=180)
+        cards = cog.godfield_sessions[channel_id].game.usable_cards(user_id)
+        for offset in range(0, min(len(cards), 125), 25):
+            self.add_item(
+                GodfieldImageSelect(
+                    cog,
+                    channel_id,
+                    user_id,
+                    cards[offset : offset + 25],
+                    offset // 25 + 1,
+                )
+            )
+
+
+class GodfieldTargetSelect(discord.ui.Select):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        card_uids: list[str],
+    ) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.card_uids = card_uids
+        game = cog.godfield_sessions[channel_id].game
+        self.version = game.version
+        options = [
+            discord.SelectOption(
+                label=(f"{player.name}（自己）" if player.user_id == user_id else player.name),
+                value=str(player.user_id),
+            )
+            for player in game.players
+            if player.alive
+        ]
+        super().__init__(
+            placeholder="選擇攻擊目標",
+            options=options,
+            custom_id=f"card:godfield:{channel_id}:{self.version}:attack-target",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的目標選單。", ephemeral=True)
+            return
+        await self.cog.submit_godfield_attack(
+            interaction,
+            self.channel_id,
+            self.card_uids,
+            int(self.values[0]),
+        )
+
+
+class GodfieldTargetView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        card_uids: list[str],
+    ) -> None:
+        super().__init__(timeout=120)
+        self.add_item(GodfieldTargetSelect(cog, channel_id, user_id, card_uids))
+
+
+class GodfieldAttackSelect(discord.ui.Select):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        game = cog.godfield_sessions[channel_id].game
+        self.version = game.version
+        options = []
+        for instance in game.usable_cards(user_id):
+            real_card = game.definition(instance)
+            card = game.visible_definition(user_id, instance)
+            if (
+                real_card.category in {"weapons", "armor", "sundries", "miracles"}
+                and (
+                    real_card.attack is not None
+                    or real_card.ability
+                    in {"atkBy2xMP", "setElement", "doubleAtk", "attackEveryEnemy", "cutCost"}
+                )
+            ):
+                options.append(
+                    discord.SelectOption(
+                        label=card.name_zh_hant[:100],
+                        value=instance.uid,
+                        description=godfield_card_summary(card)[:100],
+                    )
+                )
+        super().__init__(
+            placeholder="選 1 張主武器，可再搭配追加武器",
+            min_values=1,
+            max_values=min(25, len(options)),
+            options=options,
+            custom_id=f"card:godfield:{channel_id}:{self.version}:attack",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的攻擊選單。", ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            content="選擇這次攻擊的目標：",
+            view=GodfieldTargetView(
+                self.cog, self.channel_id, self.user_id, list(self.values)
+            ),
+        )
+
+
+class GodfieldAttackView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=120)
+        self.add_item(GodfieldAttackSelect(cog, channel_id, user_id))
+
+
+class GodfieldItemSelect(discord.ui.Select):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        game = cog.godfield_sessions[channel_id].game
+        self.version = game.version
+        options = []
+        active_abilities = {
+            "boostHP",
+            "boostMP",
+            "boostMPAndAddCurse",
+            "boostCP",
+            "boostHPOrDealDamage",
+            "addCurse",
+            "removeMildCurses",
+            "removeAllCurses",
+            "setGuardian",
+            "removeItems",
+            "removeUsedMiracles",
+            "callPhenomenon",
+        }
+        for instance in game.usable_cards(user_id):
+            real_card = game.definition(instance)
+            card = game.visible_definition(user_id, instance)
+            if (
+                real_card.category in {"sundries", "miracles"}
+                and real_card.ability in active_abilities
+            ):
+                options.append(
+                    discord.SelectOption(
+                        label=card.name_zh_hant[:100],
+                        value=instance.uid,
+                        description=godfield_card_summary(card)[:100],
+                    )
+                )
+        super().__init__(
+            placeholder="選擇要使用的資源牌",
+            options=options,
+            custom_id=f"card:godfield:{channel_id}:{self.version}:item",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的選單。", ephemeral=True)
+            return
+        session = self.cog.godfield_sessions.get(self.channel_id)
+        if session is None:
+            await interaction.response.send_message("牌局已不存在。", ephemeral=True)
+            return
+        instance = next(
+            item
+            for item in session.game.usable_cards(self.user_id)
+            if item.uid == self.values[0]
+        )
+        card = session.game.definition(instance)
+        global_abilities = {"callPhenomenon"}
+        if card.ability in global_abilities:
+            await self.cog.submit_godfield_item(
+                interaction, self.channel_id, self.values[0], self.user_id
+            )
+            return
+        await interaction.response.edit_message(
+            content="選擇這件神器的目標：",
+            view=GodfieldItemTargetView(
+                self.cog, self.channel_id, self.user_id, self.values[0]
+            ),
+        )
+
+
+class GodfieldItemView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=120)
+        self.add_item(GodfieldItemSelect(cog, channel_id, user_id))
+
+
+class GodfieldItemTargetSelect(discord.ui.Select):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        card_uid: str,
+    ) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.card_uid = card_uid
+        game = cog.godfield_sessions[channel_id].game
+        self.version = game.version
+        options = [
+            discord.SelectOption(
+                label=(f"{player.name}（自己）" if player.user_id == user_id else player.name),
+                value=str(player.user_id),
+            )
+            for player in game.players
+            if player.alive
+        ]
+        super().__init__(
+            placeholder="選擇目標",
+            options=options,
+            custom_id=f"card:godfield:{channel_id}:{self.version}:item-target",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的目標選單。", ephemeral=True)
+            return
+        await self.cog.submit_godfield_item(
+            interaction,
+            self.channel_id,
+            self.card_uid,
+            int(self.values[0]),
+        )
+
+
+class GodfieldItemTargetView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        card_uid: str,
+    ) -> None:
+        super().__init__(timeout=120)
+        self.add_item(GodfieldItemTargetSelect(cog, channel_id, user_id, card_uid))
+
+
+class GodfieldDefenseSelect(discord.ui.Select):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        game = cog.godfield_sessions[channel_id].game
+        self.version = game.version
+        pending = game.pending_attack
+        options = []
+        if pending is not None:
+            for instance in game.usable_cards(user_id):
+                real_card = game.definition(instance)
+                card = game.visible_definition(user_id, instance)
+                normal = real_card.defense is not None and can_defend(
+                    pending.element, real_card.element
+                )
+                weapon_reaction = (
+                    pending.attack_kind == "weapon"
+                    and pending.element is None
+                    and real_card.ability
+                    in {"bounceWeapon", "reflectWeapon", "blockWeapon"}
+                )
+                miracle_reaction = (
+                    pending.attack_kind == "miracle"
+                    and real_card.ability
+                    in {"bounceMiracle", "reflectMiracle", "blockMiracle"}
+                )
+                universal = real_card.ability in {
+                    "filterAtkElement",
+                    "reflectAnything",
+                    "counterAtk",
+                    "counter2xAtk",
+                    "counterBoost2xMP",
+                    "counterTakeCP",
+                    "counterCurse",
+                    "cutCost",
+                }
+                if normal or weapon_reaction or miracle_reaction or universal:
+                    options.append(
+                        discord.SelectOption(
+                            label=card.name_zh_hant[:100],
+                            value=instance.uid,
+                            description=godfield_card_summary(card)[:100],
+                        )
+                    )
+        super().__init__(
+            placeholder="選擇任意張合法防具",
+            min_values=1,
+            max_values=min(25, len(options)),
+            options=options,
+            custom_id=f"card:godfield:{channel_id}:{self.version}:defense",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的防禦選單。", ephemeral=True)
+            return
+        await self.cog.submit_godfield_defense(
+            interaction, self.channel_id, list(self.values)
+        )
+
+
+class GodfieldDefenseView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=None)
+        self.add_item(GodfieldDefenseSelect(cog, channel_id, user_id))
+
+
+class GodfieldEndTurnModal(discord.ui.Modal, title="調整終末回合"):
+    value = discord.ui.TextInput(
+        label="第幾個行動回合進入終末階段？",
+        min_length=1,
+        max_length=9,
+    )
+
+    def __init__(self, cog: "CardsCog", channel_id: int, current: int) -> None:
+        version = cog.godfield_sessions[channel_id].game.version
+        super().__init__(
+            custom_id=f"card:godfield:{channel_id}:{version}:end-turn-modal"
+        )
+        self.cog = cog
+        self.channel_id = channel_id
+        self.version = version
+        self.value.default = str(current)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        try:
+            value = int(str(self.value.value))
+        except ValueError:
+            await interaction.response.send_message("終末回合必須是正整數。", ephemeral=True)
+            return
+        await self.cog.set_godfield_end_turn(interaction, self.channel_id, value)
+
+
+class GodfieldExchangeModal(discord.ui.Modal, title="找換資源"):
+    hp = discord.ui.TextInput(label="HP", min_length=1, max_length=2)
+    mp = discord.ui.TextInput(label="MP", min_length=1, max_length=2)
+    money = discord.ui.TextInput(label="金錢", min_length=1, max_length=2)
+
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        version = cog.godfield_sessions[channel_id].game.version
+        super().__init__(
+            custom_id=f"card:godfield:{channel_id}:{version}:exchange-modal"
+        )
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.version = version
+        player = cog.godfield_sessions[channel_id].game.player(user_id)
+        self.hp.default = str(player.hp)
+        self.mp.default = str(player.mp)
+        self.money.default = str(player.money)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        try:
+            values = (
+                int(str(self.hp.value)),
+                int(str(self.mp.value)),
+                int(str(self.money.value)),
+            )
+        except ValueError:
+            await interaction.response.send_message(
+                "HP、MP 與金錢都要輸入整數。", ephemeral=True
+            )
+            return
+        await self.cog.submit_godfield_exchange(
+            interaction, self.channel_id, *values
+        )
+
+
+class GodfieldDiscardSelect(discord.ui.Select):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        game = cog.godfield_sessions[channel_id].game
+        self.version = game.version
+        options = []
+        for instance in game.hand(user_id):
+            card = game.visible_definition(user_id, instance)
+            real = game.definition(instance)
+            if real.category == "weapons" or real.ability in {"revive", "attractDanger"}:
+                continue
+            options.append(
+                discord.SelectOption(
+                    label=card.name_zh_hant[:100],
+                    value=instance.uid,
+                    description=godfield_card_summary(card)[:100],
+                )
+            )
+        action = "犧牲" if game.apocalypse_active else "捨棄"
+        super().__init__(
+            placeholder=f"選擇要{action}的神器",
+            options=options,
+            custom_id=f"card:godfield:{channel_id}:{self.version}:discard",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的選單。", ephemeral=True)
+            return
+        await self.cog.submit_godfield_discard(
+            interaction, self.channel_id, self.values[0]
+        )
+
+
+class GodfieldDiscardView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=120)
+        self.add_item(GodfieldDiscardSelect(cog, channel_id, user_id))
+
+
+class GodfieldSellItemSelect(discord.ui.Select):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        game = cog.godfield_sessions[channel_id].game
+        self.version = game.version
+        options = []
+        for instance in game.hand(user_id):
+            card = game.visible_definition(user_id, instance)
+            if game.definition(instance).ability == "sell":
+                continue
+            options.append(
+                discord.SelectOption(
+                    label=card.name_zh_hant[:100],
+                    value=instance.uid,
+                    description=godfield_card_summary(card)[:100],
+                )
+            )
+        super().__init__(
+            placeholder="選擇要強制賣出的神器",
+            options=options,
+            custom_id=f"card:godfield:{channel_id}:{self.version}:sell-item",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的選單。", ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            content="選擇要把商品賣給哪位敵人：",
+            view=GodfieldTradeTargetView(
+                self.cog,
+                self.channel_id,
+                self.user_id,
+                action="sell",
+                item_uid=self.values[0],
+            ),
+        )
+
+
+class GodfieldSellItemView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=120)
+        self.add_item(GodfieldSellItemSelect(cog, channel_id, user_id))
+
+
+class GodfieldTradeTargetSelect(discord.ui.Select):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        *,
+        action: str,
+        item_uid: str | None = None,
+    ) -> None:
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.action = action
+        self.item_uid = item_uid
+        game = cog.godfield_sessions[channel_id].game
+        self.version = game.version
+        options = [
+            discord.SelectOption(label=player.name, value=str(player.user_id))
+            for player in game.players
+            if player.alive and player.user_id != user_id
+        ]
+        super().__init__(
+            placeholder="選擇敵人",
+            options=options,
+            custom_id=f"card:godfield:{channel_id}:{self.version}:trade-target:{action}",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的選單。", ephemeral=True)
+            return
+        target_id = int(self.values[0])
+        if self.action == "sell" and self.item_uid is not None:
+            await self.cog.submit_godfield_sell(
+                interaction, self.channel_id, self.item_uid, target_id
+            )
+        else:
+            await self.cog.submit_godfield_buy(
+                interaction, self.channel_id, target_id
+            )
+
+
+class GodfieldTradeTargetView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "CardsCog",
+        channel_id: int,
+        user_id: int,
+        *,
+        action: str,
+        item_uid: str | None = None,
+    ) -> None:
+        super().__init__(timeout=120)
+        self.add_item(
+            GodfieldTradeTargetSelect(
+                cog,
+                channel_id,
+                user_id,
+                action=action,
+                item_uid=item_uid,
+            )
+        )
+
+
+class GodfieldTradeView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int, user_id: int) -> None:
+        super().__init__(timeout=120)
+        self.cog = cog
+        self.channel_id = channel_id
+        self.user_id = user_id
+        game = cog.godfield_sessions[channel_id].game
+        self.version = game.version
+        hand = game.hand(user_id)
+        abilities = {
+            game.definition(instance).ability for instance in hand
+        }
+        if "exchange" in abilities:
+            button = discord.ui.Button(
+                label="找換",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"card:godfield:{channel_id}:{self.version}:exchange",
+            )
+            button.callback = self._exchange
+            self.add_item(button)
+        if "sell" in abilities and any(
+            game.definition(instance).ability != "sell" for instance in hand
+        ):
+            button = discord.ui.Button(
+                label="賣",
+                style=discord.ButtonStyle.danger,
+                custom_id=f"card:godfield:{channel_id}:{self.version}:sell",
+            )
+            button.callback = self._sell
+            self.add_item(button)
+        if "buy" in abilities:
+            button = discord.ui.Button(
+                label="買",
+                style=discord.ButtonStyle.success,
+                custom_id=f"card:godfield:{channel_id}:{self.version}:buy",
+            )
+            button.callback = self._buy
+            self.add_item(button)
+
+    async def _check(self, interaction: discord.Interaction) -> bool:
+        if not await require_current_godfield_component(
+            self.cog, interaction, self.channel_id, self.version
+        ):
+            return False
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的交易選單。", ephemeral=True)
+            return False
+        return True
+
+    async def _exchange(self, interaction: discord.Interaction) -> None:
+        if await self._check(interaction):
+            await interaction.response.send_modal(
+                GodfieldExchangeModal(self.cog, self.channel_id, self.user_id)
+            )
+
+    async def _sell(self, interaction: discord.Interaction) -> None:
+        if await self._check(interaction):
+            await interaction.response.edit_message(
+                content="選擇要賣出的神器：",
+                view=GodfieldSellItemView(self.cog, self.channel_id, self.user_id),
+            )
+
+    async def _buy(self, interaction: discord.Interaction) -> None:
+        if await self._check(interaction):
+            await interaction.response.edit_message(
+                content="選擇要隨機抽取一件神器的敵人：",
+                view=GodfieldTradeTargetView(
+                    self.cog, self.channel_id, self.user_id, action="buy"
+                ),
+            )
+
+
+class GodfieldView(discord.ui.View):
+    def __init__(self, cog: "CardsCog", channel_id: int) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.channel_id = channel_id
+        session = cog.godfield_sessions[channel_id]
+        game = session.game
+        self.version = game.version
+        if game.phase is GodfieldPhase.LOBBY:
+            self._button("加入", discord.ButtonStyle.success, "join", self._join)
+            self._button("離開", discord.ButtonStyle.secondary, "leave", self._leave)
+            if session.confirming:
+                self._button("確認參加", discord.ButtonStyle.primary, "confirm", self._confirm)
+            else:
+                self._button("調整終末回合", discord.ButtonStyle.secondary, "end_turn", self._end_turn)
+                self._button("開始確認", discord.ButtonStyle.primary, "start", self._start)
+        elif game.phase is GodfieldPhase.PLAYING:
+            self._button("看手牌／牌圖", discord.ButtonStyle.secondary, "hand", self._hand)
+            self._button("攻擊", discord.ButtonStyle.danger, "attack", self._attack)
+            self._button("使用資源牌", discord.ButtonStyle.success, "item", self._item)
+            self._button("交易", discord.ButtonStyle.secondary, "trade", self._trade)
+            self._button(
+                "犧牲" if game.apocalypse_active else "捨棄",
+                discord.ButtonStyle.secondary,
+                "discard",
+                self._discard,
+            )
+            self._button("祈禱", discord.ButtonStyle.primary, "pray", self._pray)
+        elif game.phase is GodfieldPhase.WAITING_FOR_DEFENSE:
+            self._button("看手牌／牌圖", discord.ButtonStyle.secondary, "hand", self._hand)
+            pending = game.pending_attack
+            if pending is not None:
+                legal = [
+                    instance
+                    for instance in game.usable_cards(pending.target_id)
+                    if (
+                        (
+                            game.definition(instance).defense is not None
+                            and can_defend(
+                                pending.element, game.definition(instance).element
+                            )
+                        )
+                        or game.definition(instance).ability
+                        in {
+                            "filterAtkElement",
+                            "reflectAnything",
+                            "counterAtk",
+                            "counter2xAtk",
+                            "counterBoost2xMP",
+                            "counterTakeCP",
+                            "counterCurse",
+                            "cutCost",
+                            "bounceWeapon",
+                            "reflectWeapon",
+                            "blockWeapon",
+                            "bounceMiracle",
+                            "reflectMiracle",
+                            "blockMiracle",
+                        }
+                    )
+                ]
+                if legal:
+                    self._button("選擇防具", discord.ButtonStyle.success, "defend", self._defend)
+            self._button("不防禦", discord.ButtonStyle.danger, "no_defense", self._no_defense)
+        elif game.phase is GodfieldPhase.WAITING_FOR_PURCHASE:
+            self._button("看手牌／牌圖", discord.ButtonStyle.secondary, "hand", self._hand)
+            self._button("買下", discord.ButtonStyle.success, "buy_yes", self._buy_yes)
+            self._button("不買", discord.ButtonStyle.danger, "buy_no", self._buy_no)
+        else:
+            self._button("關閉牌桌", discord.ButtonStyle.danger, "close", self._close)
+
+    def _button(self, label: str, style: discord.ButtonStyle, action: str, callback) -> None:
+        button = discord.ui.Button(
+            label=label,
+            style=style,
+            custom_id=(
+                f"card:godfield:{self.channel_id}:{self.version}:{action}"
+            ),
+        )
+
+        async def guarded(interaction: discord.Interaction) -> None:
+            session = self.cog.godfield_sessions.get(self.channel_id)
+            if session is None or session.game.version != self.version:
+                await interaction.response.send_message(
+                    "這是舊回合的按鈕，請使用最新牌桌訊息。",
+                    ephemeral=True,
+                )
+                return
+            await callback(interaction)
+
+        button.callback = guarded
+        self.add_item(button)
+
+    async def _join(self, interaction: discord.Interaction) -> None:
+        await self.cog.join_godfield(interaction, self.channel_id)
+
+    async def _leave(self, interaction: discord.Interaction) -> None:
+        await self.cog.leave_godfield(interaction, self.channel_id)
+
+    async def _start(self, interaction: discord.Interaction) -> None:
+        await self.cog.start_godfield_confirmation(interaction, self.channel_id)
+
+    async def _confirm(self, interaction: discord.Interaction) -> None:
+        await self.cog.confirm_godfield(interaction, self.channel_id)
+
+    async def _end_turn(self, interaction: discord.Interaction) -> None:
+        session = self.cog.godfield_sessions[self.channel_id]
+        await interaction.response.send_modal(
+            GodfieldEndTurnModal(self.cog, self.channel_id, session.game.end_turn)
+        )
+
+    async def _hand(self, interaction: discord.Interaction) -> None:
+        await self.cog.show_godfield_hand(interaction, self.channel_id)
+
+    async def _attack(self, interaction: discord.Interaction) -> None:
+        await self.cog.show_godfield_attack(interaction, self.channel_id)
+
+    async def _item(self, interaction: discord.Interaction) -> None:
+        await self.cog.show_godfield_item(interaction, self.channel_id)
+
+    async def _trade(self, interaction: discord.Interaction) -> None:
+        await self.cog.show_godfield_trade(interaction, self.channel_id)
+
+    async def _discard(self, interaction: discord.Interaction) -> None:
+        await self.cog.show_godfield_discard(interaction, self.channel_id)
+
+    async def _pray(self, interaction: discord.Interaction) -> None:
+        await self.cog.pray_godfield(interaction, self.channel_id)
+
+    async def _defend(self, interaction: discord.Interaction) -> None:
+        await self.cog.show_godfield_defense(interaction, self.channel_id)
+
+    async def _no_defense(self, interaction: discord.Interaction) -> None:
+        await self.cog.submit_godfield_defense(interaction, self.channel_id, [])
+
+    async def _buy_yes(self, interaction: discord.Interaction) -> None:
+        await self.cog.submit_godfield_purchase(interaction, self.channel_id, True)
+
+    async def _buy_no(self, interaction: discord.Interaction) -> None:
+        await self.cog.submit_godfield_purchase(interaction, self.channel_id, False)
+
+    async def _close(self, interaction: discord.Interaction) -> None:
+        await self.cog.end_godfield(interaction, self.channel_id, flipped=False)
+
+
 class CardsCog(commands.Cog):
     card = app_commands.Group(name="card", description="卡牌活動與遊戲")
     # `poker` is the newcomer-friendly launcher with a game picker. The
@@ -1197,12 +2119,14 @@ class CardsCog(commands.Cog):
     )
     story = app_commands.Group(name="story", description="故事靈感卡", parent=card)
     oracle = app_commands.Group(name="oracle", description="Emoji 神諭卡", parent=card)
+    godfield = app_commands.Group(name="godfield", description="神界多人對戰", parent=card)
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.tables: dict[int, TableSession] = {}
         self.tarot_sessions: dict[int, TarotTableSession] = {}
         self.werewolf_sessions: dict[int, WerewolfTableSession] = {}
+        self.godfield_sessions: dict[int, GodfieldTableSession] = {}
         self._content_store: CardContentStore | None = None
         shared_store = getattr(bot, "session_store", None)
         self.session_store = shared_store if shared_store is not None else SessionStore()
@@ -1240,6 +2164,8 @@ class CardsCog(commands.Cog):
             return "story"
         if qualified_name.startswith("card oracle"):
             return "oracle"
+        if qualified_name.startswith("card godfield"):
+            return "godfield"
         if qualified_name in {"card poker create", "card poker create-thread"}:
             selected = cls._raw_option(interaction.data or {}, "game")
             return {
@@ -1323,6 +2249,17 @@ class CardsCog(commands.Cog):
                     if main_view.children:
                         self.bot.add_view(main_view)
                     self.bot.add_view(WerewolfRoleView(self, stored.channel_id))
+                elif stored.session_type == "godfield":
+                    session = GodfieldTableSession(
+                        GodfieldGame.from_dict(stored.state),
+                        guild_id=stored.guild_id,
+                        message_id=stored.message_id,
+                        thread_id=stored.thread_id,
+                        confirming=stored.confirming,
+                        ready_ids=set(stored.ready_ids),
+                    )
+                    self.godfield_sessions[stored.channel_id] = session
+                    self.bot.add_view(GodfieldView(self, stored.channel_id))
                 else:
                     continue
                 restored += 1
@@ -1384,6 +2321,22 @@ class CardsCog(commands.Cog):
             private_thread_ids=session.private_thread_ids,
             wolf_thread_id=session.wolf_thread_id,
             morgue_thread_id=session.morgue_thread_id,
+            confirming=session.confirming,
+            ready_ids=session.ready_ids,
+        )
+
+    def _persist_godfield(self, channel_id: int) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None or not session.guild_id:
+            return
+        if session.message is not None:
+            session.message_id = session.message.id
+        self.session_store.save_godfield(
+            channel_id=channel_id,
+            guild_id=session.guild_id,
+            game=session.game,
+            thread_id=session.thread_id,
+            message_id=session.message_id,
             confirming=session.confirming,
             ready_ids=session.ready_ids,
         )
@@ -1633,16 +2586,6 @@ class CardsCog(commands.Cog):
             await self._error(interaction, "這個頻道目前沒有 UNO 牌桌。")
             return
         await interaction.response.send_message(embed=self.make_embed(session.game, session), ephemeral=True)
-
-    @uno.command(name="flip", description="掀翻 UNO 牌桌並立即中斷遊戲")
-    @app_commands.guild_only()
-    async def uno_flip(self, interaction: discord.Interaction) -> None:
-        await self.end_table(interaction, interaction.channel_id, delete_thread=False, flipped=True)
-
-    @uno.command(name="forget", description="牌局結束後刪除目前遊戲討論串")
-    @app_commands.guild_only()
-    async def uno_forget(self, interaction: discord.Interaction) -> None:
-        await self.forget_thread(interaction, interaction.channel_id)
 
     @uno.command(name="close", description="由房主關閉目前 UNO 牌桌")
     @app_commands.guild_only()
@@ -2426,6 +3369,781 @@ class CardsCog(commands.Cog):
             f"狼人殺村莊已建立：{thread.mention}", ephemeral=True
         )
 
+    @godfield.command(name="create", description="建立 God Field 官方規則牌桌")
+    @app_commands.choices(location=LOCATION_CHOICES)
+    @app_commands.describe(
+        location="在目前頻道建桌，或自動建立公開討論串",
+        end_turn="第幾個玩家行動回合開始進入終末階段",
+    )
+    @app_commands.guild_only()
+    async def create_godfield(
+        self,
+        interaction: discord.Interaction,
+        location: app_commands.Choice[str],
+        end_turn: app_commands.Range[int, 1, 999999999] = DEFAULT_END_TURN,
+    ) -> None:
+        if location.value == "thread":
+            parent = interaction.channel
+            if not isinstance(parent, discord.TextChannel):
+                await interaction.response.send_message(
+                    "自動開討論串只能從一般文字頻道使用。", ephemeral=True
+                )
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                thread = await parent.create_thread(
+                    name=f"神界｜{display_name(interaction.user)} 的牌桌",
+                    type=discord.ChannelType.public_thread,
+                    auto_archive_duration=1440,
+                    reason="建立神界遊戲討論串",
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                await interaction.followup.send(
+                    "無法建立討論串；請給我建立與管理公開討論串的權限。",
+                    ephemeral=True,
+                )
+                return
+            channel = thread
+            channel_id = thread.id
+        else:
+            channel = interaction.channel
+            channel_id = interaction.channel_id
+            if channel is None or channel_id is None:
+                await interaction.response.send_message("只能在伺服器頻道內建桌。", ephemeral=True)
+                return
+
+        if channel_id in self.tables or channel_id in self.godfield_sessions:
+            message = "這個頻道已經有一桌遊戲了。"
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+            return
+
+        game = GodfieldGame(interaction.user.id, end_turn=int(end_turn))
+        game.add_player(interaction.user.id, display_name(interaction.user))
+        session = GodfieldTableSession(
+            game,
+            guild_id=interaction.guild_id or 0,
+            thread_id=channel_id if isinstance(channel, discord.Thread) else None,
+        )
+        self.godfield_sessions[channel_id] = session
+        if interaction.response.is_done():
+            session.message = await channel.send(
+                content=f"{interaction.user.mention} 的神界牌桌已建立！",
+                embed=self.make_godfield_embed(session),
+                view=GodfieldView(self, channel_id),
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+            await interaction.followup.send(
+                f"神界牌桌已開在 {channel.mention}", ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                embed=self.make_godfield_embed(session),
+                view=GodfieldView(self, channel_id),
+            )
+            session.message = await interaction.original_response()
+        session.message_id = session.message.id
+        self._persist_godfield(channel_id)
+
+    @godfield.command(name="help", description="查看神界官方規則與開發狀態")
+    @app_commands.guild_only()
+    async def godfield_help(self, interaction: discord.Interaction) -> None:
+        embed = discord.Embed(
+            title="神界｜God Field 官方規則相容版",
+            description=(
+                "Discord 版依目前官方規則結算，不另做簡化玩法：2～9 人、"
+                "HP 40／MP 10／金錢 20、起手 9 張，最後存活者獲勝。牌圖目錄已收錄"
+                "官網 296 張獲同意使用的圖片，並支援交易、災禍、守護神、超常現象與終末事件。"
+            ),
+            color=discord.Color.gold(),
+        )
+        embed.add_field(
+            name="回合",
+            value=(
+                "輪到你時可攻擊、使用恢復／資源牌，或在沒有主武器時祈禱抽 1 張。"
+                "攻擊可用 1 張主武器搭配追加武器；目標可使用任意張合法屬性防具。"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="終末回合",
+            value=(
+                "預設第 100 次玩家行動起進入終末階段；之後每個補牌槽位有 25% 機率"
+                "改為惡魔／特殊事件。房主可在開始確認前修改。"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="牌圖",
+            value=(
+                "使用「看手牌／牌圖」可選一張查看圖片；也可用 `/card godfield card` 搜尋"
+                "完整 296 張牌圖。"
+            ),
+            inline=False,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @godfield.command(name="card", description="搜尋並查看一張神界牌圖")
+    @app_commands.describe(name="繁中牌名、日文牌名或圖片識別字")
+    async def godfield_card(self, interaction: discord.Interaction, name: str) -> None:
+        needle = name.strip().casefold()
+        card = next(
+            (
+                item
+                for item in catalog_cards()
+                if needle in item.id.casefold()
+                or needle in item.image_name.casefold()
+                or needle in item.name_zh_hant.casefold()
+                or needle in item.name_ja.casefold()
+            ),
+            None,
+        )
+        if card is None:
+            await interaction.response.send_message("找不到這張神界牌。", ephemeral=True)
+            return
+        embed = discord.Embed(
+            title=card.name_zh_hant,
+            description=f"日文：{card.name_ja}\n{godfield_card_summary(card)}",
+            color=discord.Color.gold(),
+        )
+        filename = f"godfield-{card.image_name}.webp"
+        embed.set_image(url=f"attachment://{filename}")
+        await interaction.response.send_message(
+            embed=embed,
+            file=discord.File(str(card.image_file), filename=filename),
+            ephemeral=True,
+        )
+
+    @godfield_card.autocomplete("name")
+    async def godfield_card_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        needle = current.casefold().strip()
+        matches = [
+            card
+            for card in catalog_cards()
+            if not needle
+            or needle in card.name_zh_hant.casefold()
+            or needle in card.name_ja.casefold()
+            or needle in card.image_name.casefold()
+        ][:25]
+        return [
+            app_commands.Choice(
+                name=f"{card.name_zh_hant}｜{card.name_ja}"[:100],
+                value=card.id,
+            )
+            for card in matches
+        ]
+
+    @godfield.command(name="table", description="查看目前神界牌桌狀態")
+    @app_commands.guild_only()
+    async def godfield_table(self, interaction: discord.Interaction) -> None:
+        session = self.godfield_sessions.get(interaction.channel_id or 0)
+        if session is None:
+            await interaction.response.send_message("這裡沒有神界牌桌。", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            embed=self.make_godfield_embed(session), ephemeral=True
+        )
+
+    @godfield.command(name="hand", description="私下查看手牌與牌圖")
+    @app_commands.guild_only()
+    async def godfield_hand(self, interaction: discord.Interaction) -> None:
+        await self.show_godfield_hand(interaction, interaction.channel_id or 0)
+
+    @godfield.command(name="close", description="房主關閉目前神界牌桌")
+    @app_commands.guild_only()
+    async def godfield_close(self, interaction: discord.Interaction) -> None:
+        await self.end_godfield(interaction, interaction.channel_id or 0, flipped=False)
+
+    def make_godfield_embed(self, session: GodfieldTableSession) -> discord.Embed:
+        game = session.game
+        phase_name = {
+            GodfieldPhase.LOBBY: "等待玩家",
+            GodfieldPhase.PLAYING: "行動中",
+            GodfieldPhase.WAITING_FOR_DEFENSE: "等待防禦",
+            GodfieldPhase.WAITING_FOR_PURCHASE: "等待購買決定",
+            GodfieldPhase.FINISHED: "已結束",
+        }[game.phase]
+        embed = discord.Embed(title="神界", color=discord.Color.gold())
+        embed.description = (
+            f"狀態：{phase_name}\n"
+            f"行動回合：{game.turn_number}／{game.end_turn}\n"
+            f"終末階段：{'進行中' if game.apocalypse_active else '尚未開始'}"
+        )
+        if game.players:
+            lines = []
+            for index, player in enumerate(game.players, 1):
+                marker = "（目前）" if game.phase is not GodfieldPhase.LOBBY and index - 1 == game.turn_index else ""
+                state = "昇天" if not player.alive else f"HP {player.hp}／MP {player.mp}／金錢 {player.money}"
+                hand_count = len(game.hands.get(player.user_id, []))
+                lines.append(f"{index}. <@{player.user_id}> {marker}｜{state}｜手牌 {hand_count}")
+            embed.add_field(name="預言者", value="\n".join(lines), inline=False)
+        if session.confirming:
+            ready = "、".join(f"<@{uid}>" for uid in session.ready_ids) or "尚無"
+            embed.add_field(name="已確認", value=ready, inline=False)
+        if game.pending_attack is not None:
+            pending = game.pending_attack
+            embed.add_field(
+                name="來襲攻擊",
+                value=(
+                    f"<@{pending.attacker_id}> → <@{pending.target_id}>｜"
+                    f"攻擊 {pending.attack}｜屬性 {pending.element or '無'}"
+                ),
+                inline=False,
+            )
+        if game.phase is GodfieldPhase.LOBBY:
+            embed.set_footer(text="房主可調整終末回合；全員確認後隨機排序並發 9 張牌。")
+        else:
+            embed.set_footer(text="手牌內容只會透過僅自己可見的訊息顯示。")
+        return embed
+
+    async def _refresh_godfield(self, channel_id: int) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            return
+        if session.message is None:
+            session.message = await self._partial_message(channel_id, session.message_id)
+        if session.message is not None:
+            await session.message.edit(
+                embed=self.make_godfield_embed(session),
+                view=GodfieldView(self, channel_id),
+            )
+        self._persist_godfield(channel_id)
+
+    async def join_godfield(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這裡沒有神界牌桌。")
+            return
+        try:
+            session.game.add_player(interaction.user.id, display_name(interaction.user))
+        except GodfieldError as error:
+            await self._error(interaction, str(error))
+            return
+        await interaction.response.send_message("已加入神界牌桌。", ephemeral=True)
+        await self._refresh_godfield(channel_id)
+
+    async def leave_godfield(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這裡沒有神界牌桌。")
+            return
+        if session.confirming:
+            await self._error(interaction, "開始確認後不能離開；請先由房主取消並重開。")
+            return
+        try:
+            session.game.remove_player(interaction.user.id)
+        except GodfieldError as error:
+            await self._error(interaction, str(error))
+            return
+        await interaction.response.send_message("已離開神界牌桌。", ephemeral=True)
+        await self._refresh_godfield(channel_id)
+
+    async def set_godfield_end_turn(
+        self, interaction: discord.Interaction, channel_id: int, value: int
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這裡沒有神界牌桌。")
+            return
+        if session.confirming:
+            await self._error(interaction, "玩家確認已開始，終末回合已鎖定。")
+            return
+        try:
+            session.game.set_end_turn(interaction.user.id, value)
+        except GodfieldError as error:
+            await self._error(interaction, str(error))
+            return
+        await interaction.response.send_message(f"終末回合已改為 {value}。", ephemeral=True)
+        await self._refresh_godfield(channel_id)
+
+    async def start_godfield_confirmation(
+        self, interaction: discord.Interaction, channel_id: int
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這裡沒有神界牌桌。")
+            return
+        if interaction.user.id != session.game.host_id:
+            await self._error(interaction, "只有房主可以開始確認。")
+            return
+        if not 2 <= len(session.game.players) <= 9:
+            await self._error(interaction, "神界需要 2～9 人。")
+            return
+        session.confirming = True
+        session.ready_ids.clear()
+        await interaction.response.send_message("已開始玩家確認。", ephemeral=True)
+        await self._refresh_godfield(channel_id)
+        channel = interaction.channel
+        if channel is not None:
+            mentions = " ".join(f"<@{player.user_id}>" for player in session.game.players)
+            await channel.send(
+                f"{mentions}\n請按牌桌上的「確認參加」。",
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+
+    async def confirm_godfield(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None or not session.confirming:
+            await self._error(interaction, "房主還沒開始玩家確認。")
+            return
+        player_ids = {player.user_id for player in session.game.players}
+        if interaction.user.id not in player_ids:
+            await self._error(interaction, "你不在這桌遊戲裡。")
+            return
+        session.ready_ids.add(interaction.user.id)
+        await interaction.response.send_message("已確認參加。", ephemeral=True)
+        if session.ready_ids == player_ids:
+            session.confirming = False
+            session.game.start()
+            channel = interaction.channel
+            if channel is not None:
+                order = "\n".join(
+                    f"{index}. <@{player.user_id}>"
+                    for index, player in enumerate(session.game.players, 1)
+                )
+                await channel.send(
+                    f"**本局隨機玩家順序**\n{order}\n\n輪到 <@{session.game.current_player.user_id}>。",
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+        await self._refresh_godfield(channel_id)
+
+    async def show_godfield_hand(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這裡沒有神界牌桌。")
+            return
+        try:
+            hand = session.game.hand(interaction.user.id)
+            learned = session.game.player(interaction.user.id).learned_miracles
+        except GodfieldError as error:
+            await self._error(interaction, str(error))
+            return
+        if session.game.phase is GodfieldPhase.LOBBY:
+            await self._error(interaction, "牌局還沒開始。")
+            return
+        if not hand and not learned:
+            await interaction.response.send_message("你目前沒有神器或已觸發奇蹟。", ephemeral=True)
+            return
+        lines = [
+            f"{index}. {session.game.visible_definition(interaction.user.id, item).name_zh_hant}｜"
+            f"{godfield_card_summary(session.game.visible_definition(interaction.user.id, item))}"
+            for index, item in enumerate(hand, 1)
+        ]
+        if learned:
+            lines.append("\n**已觸發奇蹟（可支付 MP 重複使用）**")
+            lines.extend(
+                f"{index}. {session.game.definition(item).name_zh_hant}｜{godfield_card_summary(session.game.definition(item))}"
+                for index, item in enumerate(learned, 1)
+            )
+        await interaction.response.send_message(
+            "**你的神器**\n" + "\n".join(lines),
+            view=GodfieldHandView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def show_godfield_attack(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這裡沒有神界牌桌。")
+            return
+        game = session.game
+        if game.phase is not GodfieldPhase.PLAYING or game.current_player.user_id != interaction.user.id:
+            await self._error(interaction, "現在不是你的攻擊階段。")
+            return
+        legal = [
+            item
+            for item in game.usable_cards(interaction.user.id)
+            if game.definition(item).category in {"weapons", "armor", "sundries", "miracles"}
+            and (
+                game.definition(item).attack is not None
+                or game.definition(item).ability
+                in {"atkBy2xMP", "setElement", "doubleAtk", "attackEveryEnemy", "cutCost"}
+            )
+        ]
+        if not legal:
+            await self._error(interaction, "沒有可使用的攻擊牌；可嘗試祈禱。")
+            return
+        await interaction.response.send_message(
+            "選擇 1 張主武器，可再搭配追加武器：",
+            view=GodfieldAttackView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def submit_godfield_attack(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        card_uids: list[str],
+        target_id: int,
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "牌局已不存在。")
+            return
+        async with session.lock:
+            try:
+                events = session.game.play_attack(interaction.user.id, card_uids, target_id)
+            except GodfieldError as error:
+                await self._error(interaction, str(error))
+                return
+            await interaction.response.edit_message(content="攻擊已送出。", view=None)
+            await self._refresh_godfield(channel_id)
+            await self._announce_godfield_events(
+                interaction.channel, channel_id, session, events
+            )
+
+    async def show_godfield_item(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這裡沒有神界牌桌。")
+            return
+        game = session.game
+        if game.phase is not GodfieldPhase.PLAYING or game.current_player.user_id != interaction.user.id:
+            await self._error(interaction, "現在不是你的行動階段。")
+            return
+        active_abilities = {
+            "boostHP",
+            "boostMP",
+            "boostMPAndAddCurse",
+            "boostCP",
+            "boostHPOrDealDamage",
+            "addCurse",
+            "removeMildCurses",
+            "removeAllCurses",
+            "setGuardian",
+            "removeItems",
+            "removeUsedMiracles",
+            "callPhenomenon",
+        }
+        legal = [
+            item
+            for item in game.usable_cards(interaction.user.id)
+            if game.definition(item).category in {"sundries", "miracles"}
+            and game.definition(item).ability in active_abilities
+        ]
+        if not legal:
+            await self._error(interaction, "你沒有目前可主動使用的雜貨或奇蹟。")
+            return
+        await interaction.response.send_message(
+            "選擇要使用的恢復／資源牌：",
+            view=GodfieldItemView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def submit_godfield_item(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        card_uid: str,
+        target_id: int | None = None,
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "牌局已不存在。")
+            return
+        async with session.lock:
+            try:
+                events = session.game.use_item(
+                    interaction.user.id, card_uid, target_id
+                )
+            except GodfieldError as error:
+                await self._error(interaction, str(error))
+                return
+            await interaction.response.edit_message(content="已使用。", view=None)
+            await self._refresh_godfield(channel_id)
+            await self._announce_godfield_events(
+                interaction.channel, channel_id, session, events
+            )
+
+    async def show_godfield_trade(
+        self, interaction: discord.Interaction, channel_id: int
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這裡沒有神界牌桌。")
+            return
+        game = session.game
+        if game.phase is not GodfieldPhase.PLAYING or game.current_player.user_id != interaction.user.id:
+            await self._error(interaction, "現在不是你的行動階段。")
+            return
+        abilities = {
+            game.definition(instance).ability
+            for instance in game.hand(interaction.user.id)
+        }
+        if not abilities.intersection({"exchange", "sell", "buy"}):
+            await self._error(interaction, "你目前沒有找換、賣或買。")
+            return
+        await interaction.response.send_message(
+            "選擇交易方式：",
+            view=GodfieldTradeView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def show_godfield_discard(
+        self, interaction: discord.Interaction, channel_id: int
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這裡沒有神界牌桌。")
+            return
+        game = session.game
+        if game.phase is not GodfieldPhase.PLAYING or game.current_player.user_id != interaction.user.id:
+            await self._error(interaction, "現在不是你的行動階段。")
+            return
+        legal = [
+            instance
+            for instance in game.hand(interaction.user.id)
+            if game.definition(instance).category != "weapons"
+            and game.definition(instance).ability not in {"revive", "attractDanger"}
+        ]
+        if not legal:
+            await self._error(interaction, "你沒有可捨棄或犧牲的神器。")
+            return
+        action = "犧牲" if game.apocalypse_active else "捨棄"
+        await interaction.response.send_message(
+            f"選擇要{action}的神器：",
+            view=GodfieldDiscardView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def submit_godfield_exchange(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        hp: int,
+        mp: int,
+        money: int,
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "牌局已不存在。")
+            return
+        async with session.lock:
+            try:
+                events = session.game.exchange_resources(
+                    interaction.user.id, hp=hp, mp=mp, money=money
+                )
+            except GodfieldError as error:
+                await self._error(interaction, str(error))
+                return
+            await interaction.response.send_message("找換完成。", ephemeral=True)
+            await self._refresh_godfield(channel_id)
+            await self._announce_godfield_events(
+                interaction.channel, channel_id, session, events
+            )
+
+    async def submit_godfield_sell(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        item_uid: str,
+        target_id: int,
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "牌局已不存在。")
+            return
+        async with session.lock:
+            try:
+                events = session.game.sell_item(
+                    interaction.user.id, item_uid, target_id
+                )
+            except GodfieldError as error:
+                await self._error(interaction, str(error))
+                return
+            await interaction.response.edit_message(content="出售完成。", view=None)
+            await self._refresh_godfield(channel_id)
+            await self._announce_godfield_events(
+                interaction.channel, channel_id, session, events
+            )
+
+    async def submit_godfield_buy(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        target_id: int,
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "牌局已不存在。")
+            return
+        async with session.lock:
+            try:
+                events = session.game.offer_purchase(
+                    interaction.user.id, target_id
+                )
+            except GodfieldError as error:
+                await self._error(interaction, str(error))
+                return
+            await interaction.response.edit_message(content="已抽取商品。", view=None)
+            await self._refresh_godfield(channel_id)
+            await self._announce_godfield_events(
+                interaction.channel, channel_id, session, events
+            )
+
+    async def submit_godfield_discard(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        item_uid: str,
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "牌局已不存在。")
+            return
+        async with session.lock:
+            try:
+                events = session.game.discard_or_sacrifice(
+                    interaction.user.id, item_uid
+                )
+            except GodfieldError as error:
+                await self._error(interaction, str(error))
+                return
+            await interaction.response.edit_message(content="已完成。", view=None)
+            await self._refresh_godfield(channel_id)
+            await self._announce_godfield_events(
+                interaction.channel, channel_id, session, events
+            )
+
+    async def show_godfield_defense(
+        self, interaction: discord.Interaction, channel_id: int
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None or session.game.pending_attack is None:
+            await self._error(interaction, "目前沒有等待防禦的攻擊。")
+            return
+        if session.game.pending_attack.target_id != interaction.user.id:
+            await self._error(interaction, "只有被攻擊的玩家可以防禦。")
+            return
+        await interaction.response.send_message(
+            "選擇這次要使用的防具：",
+            view=GodfieldDefenseView(self, channel_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def submit_godfield_defense(
+        self, interaction: discord.Interaction, channel_id: int, card_uids: list[str]
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "牌局已不存在。")
+            return
+        async with session.lock:
+            try:
+                events = session.game.defend(interaction.user.id, card_uids)
+            except GodfieldError as error:
+                await self._error(interaction, str(error))
+                return
+            if interaction.message is not None and interaction.message.flags.ephemeral:
+                await interaction.response.edit_message(content="防禦已結算。", view=None)
+            else:
+                await interaction.response.send_message("防禦已結算。", ephemeral=True)
+            await self._refresh_godfield(channel_id)
+            await self._announce_godfield_events(
+                interaction.channel, channel_id, session, events
+            )
+
+    async def submit_godfield_purchase(
+        self,
+        interaction: discord.Interaction,
+        channel_id: int,
+        accept: bool,
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "牌局已不存在。")
+            return
+        async with session.lock:
+            try:
+                events = session.game.resolve_purchase(
+                    interaction.user.id, accept=accept
+                )
+            except GodfieldError as error:
+                await self._error(interaction, str(error))
+                return
+            await interaction.response.send_message(
+                "購買已完成。" if accept else "已放棄購買。",
+                ephemeral=True,
+            )
+            await self._refresh_godfield(channel_id)
+            await self._announce_godfield_events(
+                interaction.channel, channel_id, session, events
+            )
+
+    async def pray_godfield(self, interaction: discord.Interaction, channel_id: int) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "牌局已不存在。")
+            return
+        async with session.lock:
+            try:
+                events = session.game.pray(interaction.user.id)
+            except GodfieldError as error:
+                await self._error(interaction, str(error))
+                return
+            await interaction.response.send_message("祈禱完成。", ephemeral=True)
+            await self._refresh_godfield(channel_id)
+            await self._announce_godfield_events(
+                interaction.channel, channel_id, session, events
+            )
+
+    async def _announce_godfield_events(
+        self,
+        channel: discord.abc.Messageable | None,
+        channel_id: int,
+        session: GodfieldTableSession,
+        events,
+    ) -> None:
+        if channel is None or not events:
+            return
+        text = "\n".join(event.text for event in events if event.public)
+        if session.game.phase is GodfieldPhase.WAITING_FOR_DEFENSE:
+            pending = session.game.pending_attack
+            if pending is not None:
+                text += f"\n\n等待 <@{pending.target_id}> 選擇防禦。"
+        elif session.game.phase is GodfieldPhase.WAITING_FOR_PURCHASE:
+            pending_purchase = session.game.pending_purchase
+            if pending_purchase is not None:
+                text += f"\n\n等待 <@{pending_purchase.buyer_id}> 決定是否購買。"
+        elif session.game.phase is GodfieldPhase.PLAYING:
+            text += f"\n\n輪到 <@{session.game.current_player.user_id}>。"
+        await channel.send(
+            text,
+            view=GodfieldView(self, channel_id),
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+
+    async def end_godfield(
+        self, interaction: discord.Interaction, channel_id: int, *, flipped: bool
+    ) -> None:
+        session = self.godfield_sessions.get(channel_id)
+        if session is None:
+            await self._error(interaction, "這裡沒有神界牌桌。")
+            return
+        player_ids = {player.user_id for player in session.game.players}
+        if flipped:
+            if interaction.user.id not in player_ids:
+                await self._error(interaction, "只有這桌的玩家可以掀翻牌桌。")
+                return
+        elif interaction.user.id != session.game.host_id:
+            await self._error(interaction, "只有房主可以關閉牌桌。")
+            return
+        if session.thread_id == channel_id:
+            self.closed_thread_hosts[channel_id] = session.game.host_id
+            self.session_store.remember_closed_thread(
+                channel_id, session.guild_id, session.game.host_id
+            )
+        self.godfield_sessions.pop(channel_id, None)
+        self.session_store.delete(channel_id)
+        text = "神界牌桌已被玩家掀翻，遊戲立刻中斷。" if flipped else "神界牌桌已由房主關閉。"
+        await interaction.response.send_message(text, ephemeral=True)
+        if session.message is not None:
+            await session.message.edit(content=text, embed=None, view=None)
+
     @poker.command(name="create", description="在目前頻道建立一桌")
     @app_commands.describe(game="選擇遊戲")
     @app_commands.choices(
@@ -2663,27 +4381,50 @@ class CardsCog(commands.Cog):
             ephemeral=True,
         )
 
-    @poker.command(name="flip", description="掀翻牌桌：立刻中斷遊戲，但保留頻道或討論串")
-    @app_commands.guild_only()
-    async def flip_command(self, interaction: discord.Interaction) -> None:
-        await self.end_table(interaction, interaction.channel_id, delete_thread=False, flipped=True)
-
-    @poker.command(name="forget", description="遺忘它吧：確認沒有進行中的牌局後刪除討論串")
-    @app_commands.guild_only()
-    async def forget_command(self, interaction: discord.Interaction) -> None:
-        await self.forget_thread(interaction, interaction.channel_id)
-
     @poker.command(name="close", description="由房主關閉目前牌桌")
     @app_commands.guild_only()
     async def close_command(self, interaction: discord.Interaction) -> None:
         await self.close_table(interaction, interaction.channel_id)
 
-    @card.command(name="flip", description="掀翻目前的 Poker 或 UNO 牌桌")
+    @card.command(name="flip", description="掀翻目前頻道的遊戲牌桌")
     @app_commands.guild_only()
     async def shared_flip_command(self, interaction: discord.Interaction) -> None:
+        channel_id = interaction.channel_id
+        if channel_id is not None and channel_id in self.godfield_sessions:
+            await self.end_godfield(interaction, channel_id, flipped=True)
+            return
+        if channel_id is not None and channel_id in self.tarot_sessions:
+            session = self.tarot_sessions[channel_id]
+            if interaction.user.id != session.reading.owner_id:
+                await self._error(interaction, "只有這桌的玩家可以掀翻牌桌。")
+                return
+            self.tarot_sessions.pop(channel_id, None)
+            self.session_store.delete(channel_id)
+            if session.thread_id == channel_id:
+                self.closed_thread_hosts[channel_id] = session.reading.owner_id
+                self.session_store.remember_closed_thread(
+                    channel_id, session.guild_id, session.reading.owner_id
+                )
+            await interaction.response.send_message(
+                "塔羅牌局已被掀翻並立即中斷。", ephemeral=True
+            )
+            if session.message is not None:
+                await session.message.edit(
+                    content="塔羅牌局已被掀翻並立即中斷。",
+                    embed=None,
+                    view=None,
+                )
+            return
+        if channel_id is not None:
+            werewolf = self._werewolf_session_containing(channel_id)
+            if werewolf is not None:
+                await self.end_werewolf(
+                    interaction, werewolf.main_thread_id, flipped=True
+                )
+                return
         await self.end_table(
             interaction,
-            interaction.channel_id,
+            channel_id,
             delete_thread=False,
             flipped=True,
         )
@@ -2692,6 +4433,23 @@ class CardsCog(commands.Cog):
     @app_commands.guild_only()
     async def shared_forget_command(self, interaction: discord.Interaction) -> None:
         await self.forget_thread(interaction, interaction.channel_id)
+
+    def _werewolf_session_containing(
+        self, channel_id: int
+    ) -> WerewolfTableSession | None:
+        direct = self.werewolf_sessions.get(channel_id)
+        if direct is not None:
+            return direct
+        for session in self.werewolf_sessions.values():
+            related = set(session.private_thread_ids.values())
+            related.update(
+                thread_id
+                for thread_id in (session.wolf_thread_id, session.morgue_thread_id)
+                if thread_id is not None
+            )
+            if channel_id in related:
+                return session
+        return None
 
     async def join_table(self, interaction: discord.Interaction, channel_id: int | None) -> None:
         session = self._session(channel_id)
@@ -2830,9 +4588,25 @@ class CardsCog(commands.Cog):
             await self._error(interaction, "「遺忘它吧」只能在機器人自動建立的遊戲討論串內使用。")
             return
         session = self._session(channel_id)
-        if session is not None and (
-            session.game.phase is not Phase.FINISHED or session.confirming
-        ):
+        godfield_session = self.godfield_sessions.get(channel_id)
+        tarot_session = self.tarot_sessions.get(channel_id)
+        werewolf_session = self._werewolf_session_containing(channel_id)
+        has_active_game = (
+            session is not None
+            and (session.game.phase is not Phase.FINISHED or session.confirming)
+        ) or (
+            godfield_session is not None
+            and (
+                godfield_session.game.phase is not GodfieldPhase.FINISHED
+                or godfield_session.confirming
+            )
+        ) or (
+            tarot_session is not None and not tarot_session.reading.completed
+        ) or (
+            werewolf_session is not None
+            and werewolf_session.game.phase is not WerewolfPhase.GAME_OVER
+        )
+        if has_active_game:
             await self._error(
                 interaction,
                 "這個討論串還有牌局。請先讓牌局結束，或使用「掀翻牌桌」中斷，再使用「遺忘它吧」。",
@@ -2841,6 +4615,12 @@ class CardsCog(commands.Cog):
         expected_host = (
             session.game.host_id
             if session is not None
+            else godfield_session.game.host_id
+            if godfield_session is not None
+            else tarot_session.reading.owner_id
+            if tarot_session is not None
+            else werewolf_session.game.host_id
+            if werewolf_session is not None
             else self.closed_thread_hosts.get(channel_id)
         )
         member = interaction.user
@@ -2856,7 +4636,14 @@ class CardsCog(commands.Cog):
             )
             return
         bot_user = self.bot.user
-        if session is None and bot_user is not None and channel.owner_id != bot_user.id:
+        if (
+            session is None
+            and godfield_session is None
+            and tarot_session is None
+            and werewolf_session is None
+            and bot_user is not None
+            and channel.owner_id != bot_user.id
+        ):
             await self._error(interaction, "這不是我自動建立的遊戲討論串，不會刪除。")
             return
 
@@ -2878,6 +4665,13 @@ class CardsCog(commands.Cog):
             )
             return
         self.tables.pop(channel_id, None)
+        self.godfield_sessions.pop(channel_id, None)
+        self.tarot_sessions.pop(channel_id, None)
+        if (
+            werewolf_session is not None
+            and werewolf_session.main_thread_id == channel_id
+        ):
+            self.werewolf_sessions.pop(channel_id, None)
         self.closed_thread_hosts.pop(channel_id, None)
         self.session_store.forget_closed_thread(channel_id)
         self.session_store.delete(channel_id)
@@ -4647,23 +6441,37 @@ class CardsCog(commands.Cog):
         await self._set_werewolf_main_locked(session, False)
 
     async def end_werewolf(
-        self, interaction: discord.Interaction, main_thread_id: int
+        self,
+        interaction: discord.Interaction,
+        main_thread_id: int,
+        *,
+        flipped: bool = False,
     ) -> None:
         session = self.werewolf_sessions.get(main_thread_id)
         if session is None:
             await self._error(interaction, "這局狼人殺已不存在。")
             return
-        if interaction.user.id != session.game.host_id:
+        player_ids = {player.user_id for player in session.game.players}
+        if flipped:
+            if interaction.user.id not in player_ids:
+                await self._error(interaction, "只有這局的玩家可以掀翻牌桌。")
+                return
+        elif interaction.user.id != session.game.host_id:
             await self._error(interaction, "只有房主可以取消或結束整局。")
             return
-        await interaction.response.send_message("狼人殺已由房主結束。", ephemeral=True)
+        ending_text = (
+            "(╯°□°）╯︵ ┻━┻ 狼人殺已被玩家掀翻，遊戲立刻中斷。"
+            if flipped
+            else "狼人殺已由房主結束。"
+        )
+        await interaction.response.send_message(ending_text, ephemeral=True)
         async with session.lock:
             session.game.phase = WerewolfPhase.GAME_OVER
             main = await self._werewolf_main_thread(session)
             if main is not None:
                 try:
                     await main.edit(locked=False, archived=False)
-                    await main.send("**狼人殺已由房主結束。**")
+                    await main.send(f"**{ending_text}**")
                     if session.message is not None:
                         await session.message.edit(
                             embed=self.make_werewolf_embed(session), view=None
@@ -4684,6 +6492,12 @@ class CardsCog(commands.Cog):
                         await thread.edit(archived=True, locked=True)
                     except (discord.Forbidden, discord.HTTPException):
                         pass
+            self.closed_thread_hosts[main_thread_id] = session.game.host_id
+            self.session_store.remember_closed_thread(
+                main_thread_id,
+                session.guild_id,
+                session.game.host_id,
+            )
             self.werewolf_sessions.pop(main_thread_id, None)
             self.session_store.delete(main_thread_id)
 
@@ -5169,7 +6983,8 @@ class CardPartyBot(commands.Bot):
         "- `/card werewolf`：建立狼人殺\n"
         "- `/card tarot`：建立塔羅牌局\n"
         "- `/card story`：抽取故事靈感\n"
-        "- `/card oracle`：抽取 Emoji／表符"
+        "- `/card oracle`：抽取 Emoji／表符\n"
+        "- `/card godfield`：建立神界多人對戰"
     )
 
     def __init__(self) -> None:

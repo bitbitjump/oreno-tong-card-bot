@@ -5,6 +5,7 @@ from pathlib import Path
 
 from card_party_bot.bluff import BluffGame
 from card_party_bot.games import BigTwoGame, CheatGame, NinetyNineGame, OldMaidGame, Phase
+from card_party_bot.godfield import GodfieldGame
 from card_party_bot.session_store import (
     SessionStore,
     deserialize_game,
@@ -119,6 +120,34 @@ class SessionStoreTest(unittest.TestCase):
 
             restarted.forget_closed_thread(100)
             self.assertEqual(SessionStore(path).closed_thread_hosts(), {})
+
+    def test_godfield_session_survives_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.sqlite3"
+            game = GodfieldGame(10, end_turn=77, rng=random.Random(9))
+            game.add_player(10, "房主")
+            game.add_player(20, "玩家")
+            game.start()
+            store = SessionStore(path)
+            store.save_godfield(
+                channel_id=100,
+                guild_id=200,
+                game=game,
+                thread_id=100,
+                message_id=300,
+                confirming=False,
+                ready_ids=set(),
+            )
+
+            record = SessionStore(path).load_all()[0]
+            restored = GodfieldGame.from_dict(record.state)
+            self.assertEqual(record.session_type, "godfield")
+            self.assertEqual(restored.end_turn, 77)
+            self.assertEqual(restored.turn_number, 1)
+            self.assertEqual(
+                [len(restored.hand(player.user_id)) for player in restored.players],
+                [9, 9],
+            )
 
     def test_guild_module_settings_are_independent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

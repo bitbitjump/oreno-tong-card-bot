@@ -17,3 +17,9 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+card_party_bot = [
+  "assets/godfield/cards.json",
+  "assets/godfield/images/*/*.webp",
+]

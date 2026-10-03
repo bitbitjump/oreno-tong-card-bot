@@ -23,6 +23,7 @@ from .games import (
     Player,
     classify_big_two,
 )
+from .godfield import GodfieldGame
 from .tarot import DrawnTarot, SpreadPosition, TAROT_CARDS, TarotSession, TarotSpread
 from .werewolf import Role, WerewolfGame, WerewolfPhase, WerewolfRules
 from .uno import UnoCard, UnoGame
@@ -699,6 +700,32 @@ class SessionStore:
             confirming=confirming,
             ready_ids=ready_ids,
             state=state,
+            status=game.phase.value,
+        )
+
+    def save_godfield(
+        self,
+        *,
+        channel_id: int,
+        guild_id: int,
+        game: GodfieldGame,
+        thread_id: int | None,
+        message_id: int | None,
+        confirming: bool,
+        ready_ids: set[int],
+    ) -> None:
+        self._upsert(
+            channel_id=channel_id,
+            guild_id=guild_id,
+            session_type="godfield",
+            game_type="godfield_core",
+            owner_id=game.host_id,
+            thread_id=thread_id,
+            message_id=message_id,
+            order_message_id=None,
+            confirming=confirming,
+            ready_ids=ready_ids,
+            state=game.to_dict(),
             status=game.phase.value,
         )
 

@@ -22,6 +22,11 @@ GAME_MODULES: tuple[GameModule, ...] = (
     GameModule("story", "故事靈感卡", "內建與伺服器自訂故事牌庫"),
     GameModule("oracle", "Emoji 神諭卡", "內建與伺服器自訂神諭牌庫"),
     GameModule(
+        "godfield",
+        "神界",
+        "依 God Field 官方規則重現的完整多人對戰",
+    ),
+    GameModule(
         "werewolf",
         "狼人殺",
         "公開主討論串、玩家私人討論串與夜間角色行動",
