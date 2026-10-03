@@ -10,6 +10,7 @@ import re
 from typing import cast
 
 import discord
+from nacl.signing import VerifyKey
 from discord import app_commands
 from discord.ext import commands
 
@@ -7017,6 +7018,11 @@ class CardPartyBot(commands.Bot):
         """Start the HTTP wake/interaction server once, even before Gateway login."""
 
         if self.interaction_server is not None:
+            if self.interaction_server.verify_key is None and lookup_public_key:
+                public_key = str((await self.application_info()).verify_key)
+                self.interaction_server.verify_key = VerifyKey(
+                    bytes.fromhex(public_key.strip())
+                )
             return True
         http_enabled = os.getenv("ENABLE_HTTP_INTERACTIONS", "1").lower() not in {
             "0", "false", "no", "off",
@@ -7026,17 +7032,18 @@ class CardPartyBot(commands.Bot):
         public_key = os.getenv("DISCORD_PUBLIC_KEY", "").strip()
         if not public_key and lookup_public_key:
             public_key = str((await self.application_info()).verify_key)
-        if not public_key:
-            print(
-                "DISCORD_PUBLIC_KEY 尚未設定；等 Gateway 登入後再啟動 HTTP interactions。"
-            )
-            return False
         server = InteractionServer(self, public_key)
         host = os.getenv("INTERACTIONS_HOST", "0.0.0.0")
         port = int(os.getenv("PORT", os.getenv("INTERACTIONS_PORT", "8080")))
         await server.start(host, port)
         self.interaction_server = server
-        print(f"HTTP interactions listening on {host}:{port}/interactions")
+        if public_key:
+            print(f"HTTP interactions listening on {host}:{port}/interactions")
+        else:
+            print(
+                f"HTTP wake page listening on {host}:{port}; "
+                "Gateway 登入後再啟用 /interactions 驗證。"
+            )
         return True
 
     async def on_ready(self) -> None:

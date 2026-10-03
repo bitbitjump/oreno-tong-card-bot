@@ -30,6 +30,9 @@ async def run_bot(
             except discord.HTTPException as error:
                 if error.status != 429:
                     raise
+                # A failed login happens before discord.py enters its normal
+                # client context, so close the temporary HTTP session ourselves.
+                await client.http.close()
                 print(
                     "Discord 暫時限制登入；網站保持在線，"
                     f"{backoff:.0f} 秒後重試 Gateway。"

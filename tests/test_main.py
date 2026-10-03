@@ -31,6 +31,7 @@ class StartupTest(unittest.IsolatedAsyncioTestCase):
             lookup_public_key=False
         )
         self.assertEqual(bot.start.await_count, 2)
+        bot.http.close.assert_awaited_once()
         sleep.assert_awaited_once_with(2)
         bot.close.assert_awaited_once()
 

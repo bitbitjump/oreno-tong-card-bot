@@ -33,9 +33,11 @@ class InteractionServer:
     such as mentioning the bot and session-scoped Party rules.
     """
 
-    def __init__(self, bot: Any, public_key: str) -> None:
+    def __init__(self, bot: Any, public_key: str | None = None) -> None:
         self.bot = bot
-        self.verify_key = VerifyKey(bytes.fromhex(public_key.strip()))
+        self.verify_key = (
+            VerifyKey(bytes.fromhex(public_key.strip())) if public_key else None
+        )
         self.runner: web.AppRunner | None = None
         self._oauth_states: dict[str, float] = {}
         self._dashboard_sessions: dict[str, OAuthDashboardSession] = {}
@@ -507,6 +509,10 @@ a{{color:#9da5ff}}</style></head><body><main><h1>{title}</h1><p>{message}</p>
 <a href="/">回到喚醒頁</a></main></body></html>"""
 
     async def interactions(self, request: web.Request) -> web.Response:
+        if self.verify_key is None:
+            raise web.HTTPServiceUnavailable(
+                text="Discord interaction verification is not ready"
+            )
         signature = request.headers.get("X-Signature-Ed25519", "")
         timestamp = request.headers.get("X-Signature-Timestamp", "")
         body = await request.read()

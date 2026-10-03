@@ -66,6 +66,18 @@ class InteractionServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(await response.json(), {"type": 1})
 
+    async def test_wake_page_runs_without_public_key(self) -> None:
+        receiver = InteractionServer(self.bot)
+        client = TestClient(TestServer(receiver.create_app()))
+        await client.start_server()
+        try:
+            health = await client.get("/healthz")
+            interaction = await client.post("/interactions", data=b"{}")
+            self.assertEqual(health.status, 200)
+            self.assertEqual(interaction.status, 503)
+        finally:
+            await client.close()
+
     async def test_root_page_wakes_and_reports_gateway_status(self) -> None:
         response = await self.client.get("/")
         text = await response.text()
